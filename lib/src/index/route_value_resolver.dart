@@ -39,15 +39,22 @@ final class ValueDeclarations {
 
   final _initializers = <Element, Expression>{};
 
+  /// 분석한 유닛 안의 하위 타입이 getter·필드로 재정의한 인스턴스 필드다.
+  final _overridden = <Element>{};
+
   /// [unit]의 최상위 변수·static 필드·초기식이 있는 final 인스턴스 필드를 모은다.
   ///
   /// final·const만 모은다 — 다시 대입될 수 있는 변수는 초기식만으로 값을 증명할
   /// 수 없다. 초기식이 있는 final 필드는 생성자가 다시 대입할 수 없다(컴파일 오류).
+  /// 인스턴스 필드는 암묵적 getter라 하위 타입이 재정의할 수 있다 — 분석한 유닛
+  /// 안에 같은 이름을 재정의하는 멤버가 있으면 초기식을 믿지 않는다. 모든 유닛을
+  /// 모은 뒤에 [initializerOf]를 불러야 한다.
   void collect(CompilationUnit unit) =>
       unit.accept(_DeclarationCollector(this));
 
   /// 증명된 초기식이다.
-  Expression? initializerOf(Element element) => _initializers[element];
+  Expression? initializerOf(Element element) =>
+      _overridden.contains(element) ? null : _initializers[element];
 }
 
 final class _DeclarationCollector extends RecursiveAstVisitor<void> {
@@ -69,6 +76,45 @@ final class _DeclarationCollector extends RecursiveAstVisitor<void> {
     }
     super.visitVariableDeclaration(node);
   }
+
+  @override
+  void visitClassDeclaration(ClassDeclaration node) {
+    _recordOverrides(node.declaredFragment?.element);
+    super.visitClassDeclaration(node);
+  }
+
+  @override
+  void visitMixinDeclaration(MixinDeclaration node) {
+    _recordOverrides(node.declaredFragment?.element);
+    super.visitMixinDeclaration(node);
+  }
+
+  @override
+  void visitEnumDeclaration(EnumDeclaration node) {
+    _recordOverrides(node.declaredFragment?.element);
+    super.visitEnumDeclaration(node);
+  }
+
+  /// [type]이 선언한 getter·필드가 가리는 상위 타입의 인스턴스 필드를 적는다.
+  void _recordOverrides(InterfaceElement? type) {
+    if (type == null) return;
+    final names = <String>{
+      for (final getter in type.getters)
+        if (!getter.isStatic) ?getter.name,
+      for (final field in type.fields)
+        if (!field.isStatic) ?field.name,
+    };
+    if (names.isEmpty) return;
+    for (final supertype in type.allSupertypes) {
+      final owner = supertype.element;
+      for (final name in names) {
+        // 다른 라이브러리의 private 이름은 재정의가 아니라 별개 멤버다.
+        if (name.startsWith('_') && owner.library != type.library) continue;
+        final field = owner.getField(name);
+        if (field != null && !field.isStatic) target._overridden.add(field);
+      }
+    }
+  }
 }
 
 /// 문자열 식을 URL 조각으로 푸는 해석기다.
@@ -85,9 +131,56 @@ final class RouteValueResolver {
 
   static const _maxDepth = 12;
 
+  /// 식 하나를 풀 때 쓰는 조각 수·문자 수·방문 수 상한이다. 정규 템플릿 상한
+  /// ([maxRouteTemplateLength])의 몇 배면 실제 URL에는 충분하다. 선언이 서로를
+  /// 여러 번 보간하면 펼친 결과가 지수로 커지므로, 상한을 넘으면 식 전체를 값
+  /// 조각 하나로 내린다.
+  static const _maxParts = 512;
+  static const _maxCharacters = 4 * maxRouteTemplateLength;
+  static const _maxSteps = 4096;
+
+  /// 상한을 넘어 값 조각으로 내린 식의 수다(`route-value-budget:`).
+  var budgetExceeded = 0;
+
+  /// 프로젝트 선언(최상위·필드)의 풀이 결과다. 문맥과 무관해 한 번만 푼다.
+  final _declarationParts = <Element, List<UrlPart>>{};
+
+  /// 지역 변수의 증명된 초기식이다(없으면 null).
+  final _localInitializers = <LocalVariableElement, Expression?>{};
+
+  var _partCount = 0;
+  var _characters = 0;
+  var _steps = 0;
+
+  /// 깊이·순환 때문에 값 조각으로 끊은 횟수다. 끊긴 결과는 문맥에 따라 달라져
+  /// 메모하지 않는다.
+  var _cuts = 0;
+
   /// [expression]을 조각으로 푼다.
   ResolvedUrl resolve(Expression expression) {
-    return ResolvedUrl(_parts(expression, 0, <Element>{}));
+    _partCount = 0;
+    _characters = 0;
+    _steps = 0;
+    try {
+      return ResolvedUrl(_parts(expression, 0, <Element>{}));
+    } on _BudgetExceeded {
+      budgetExceeded++;
+      return ResolvedUrl([
+        ValueUrlPart(fromParameter: _parameterDerived(expression)),
+      ]);
+    }
+  }
+
+  /// 만든 조각을 예산에 올린다.
+  List<UrlPart> _charge(List<UrlPart> parts) {
+    _partCount += parts.length;
+    for (final part in parts) {
+      if (part is LiteralUrlPart) _characters += part.text.length;
+    }
+    if (_partCount > _maxParts || _characters > _maxCharacters) {
+      throw const _BudgetExceeded();
+    }
+    return parts;
   }
 
   List<UrlPart> _parts(
@@ -95,10 +188,14 @@ final class RouteValueResolver {
     int depth,
     Set<Element> visiting,
   ) {
-    if (depth > _maxDepth) return [const ValueUrlPart()];
+    if (++_steps > _maxSteps) throw const _BudgetExceeded();
+    if (depth > _maxDepth) {
+      _cuts++;
+      return _charge([const ValueUrlPart()]);
+    }
     final node = expression.unParenthesized;
     return switch (node) {
-      SimpleStringLiteral(:final value) => [LiteralUrlPart(value)],
+      SimpleStringLiteral(:final value) => _charge([LiteralUrlPart(value)]),
       AdjacentStrings(:final strings) => [
         for (final string in strings) ..._parts(string, depth + 1, visiting),
       ],
@@ -119,7 +216,7 @@ final class RouteValueResolver {
   ) => [
     for (final element in node.elements)
       if (element is InterpolationString)
-        LiteralUrlPart(element.value)
+        ..._charge([LiteralUrlPart(element.value)])
       else if (element is InterpolationExpression)
         ..._interpolated(element.expression, depth, visiting),
   ];
@@ -132,7 +229,7 @@ final class RouteValueResolver {
   ) {
     final local = _localVariable(expression);
     if (local != null && _isQueryTailLocal(expression, local)) {
-      return [const QueryTailUrlPart()];
+      return _charge([const QueryTailUrlPart()]);
     }
     return _parts(expression, depth + 1, visiting);
   }
@@ -144,7 +241,7 @@ final class RouteValueResolver {
   ) {
     final type = node.staticType;
     if (type == null || !type.isDartCoreString) {
-      return [const ValueUrlPart()];
+      return _charge([const ValueUrlPart()]);
     }
     return [
       ..._parts(node.leftOperand, depth + 1, visiting),
@@ -156,14 +253,25 @@ final class RouteValueResolver {
   List<UrlPart> _reference(Expression node, int depth, Set<Element> visiting) {
     final element = referencedVariable(node);
     final opaque = ValueUrlPart(fromParameter: _parameterDerived(node));
-    if (element == null) return [opaque];
+    if (element == null) return _charge([opaque]);
     final constant = _constantString(element);
-    if (constant != null) return [LiteralUrlPart(constant)];
-    if (!visiting.add(element)) return [opaque];
+    if (constant != null) return _charge([LiteralUrlPart(constant)]);
+    final known = _declarationParts[element];
+    if (known != null) return _charge(known);
+    if (!visiting.add(element)) {
+      _cuts++;
+      return _charge([opaque]);
+    }
     try {
-      final initializer = initializerOf(node, element);
-      if (initializer == null) return [opaque];
-      return _parts(initializer, depth + 1, visiting);
+      final declared = declarations.initializerOf(element);
+      final initializer = declared ?? _localInitializer(node, element);
+      if (initializer == null) return _charge([opaque]);
+      final cuts = _cuts;
+      final parts = _parts(initializer, depth + 1, visiting);
+      if (declared != null && cuts == _cuts) {
+        _declarationParts[element] = mergeUrlLiterals(parts);
+      }
+      return parts;
     } finally {
       visiting.remove(element);
     }
@@ -182,12 +290,16 @@ final class RouteValueResolver {
   /// 다시 대입되지 않는 지역 변수의 초기식이다.
   Expression? _localInitializer(Expression usage, VariableElement element) {
     if (element is! LocalVariableElement) return null;
+    if (_localInitializers.containsKey(element)) {
+      return _localInitializers[element];
+    }
     final scope = _outermostBody(usage);
     if (scope == null) return null;
     final finder = _LocalFinder(element);
     scope.accept(finder);
-    if (finder.assigned) return null;
-    return finder.declaration?.initializer;
+    return _localInitializers[element] = finder.assigned
+        ? null
+        : finder.declaration?.initializer;
   }
 
   LocalVariableElement? _localVariable(Expression expression) {
@@ -236,6 +348,11 @@ final class RouteValueResolver {
 
 enum _Tail { no, empty, query }
 
+/// 식 하나의 풀이가 예산을 넘었다는 신호다.
+final class _BudgetExceeded implements Exception {
+  const _BudgetExceeded();
+}
+
 /// 식이 매개변수나 매개변수의 속성(`endpoint.path`)인지다.
 bool _parameterDerived(Expression expression) {
   final node = expression.unParenthesized;
@@ -277,6 +394,11 @@ FunctionBody? _outermostBody(AstNode node) {
   return found;
 }
 
+/// 지역 변수 하나의 선언과 쓰기를 찾는다.
+///
+/// 쓰기는 문법 노드를 열거하지 않고 쓰기 문맥으로 판정한다 — 대입·복합 대입·
+/// 증감뿐 아니라 `for (x in …)`의 루프 대상과 패턴 대입(`(x, _) = …`)도 같은
+/// 변수를 다시 쓴다.
 final class _LocalFinder extends RecursiveAstVisitor<void> {
   _LocalFinder(this.element);
 
@@ -288,6 +410,12 @@ final class _LocalFinder extends RecursiveAstVisitor<void> {
   void visitVariableDeclaration(VariableDeclaration node) {
     if (node.declaredFragment?.element == element) declaration = node;
     super.visitVariableDeclaration(node);
+  }
+
+  @override
+  void visitSimpleIdentifier(SimpleIdentifier node) {
+    if (node.element == element && node.inSetterContext()) assigned = true;
+    super.visitSimpleIdentifier(node);
   }
 
   @override
@@ -306,5 +434,17 @@ final class _LocalFinder extends RecursiveAstVisitor<void> {
   void visitPrefixExpression(PrefixExpression node) {
     if (node.writeElement?.baseElement == element) assigned = true;
     super.visitPrefixExpression(node);
+  }
+
+  @override
+  void visitForEachPartsWithIdentifier(ForEachPartsWithIdentifier node) {
+    if (node.identifier.element == element) assigned = true;
+    super.visitForEachPartsWithIdentifier(node);
+  }
+
+  @override
+  void visitAssignedVariablePattern(AssignedVariablePattern node) {
+    if (node.element == element) assigned = true;
+    super.visitAssignedVariablePattern(node);
   }
 }

@@ -16,6 +16,7 @@ import 'package:analyzer/dart/ast/ast.dart';
 import 'package:analyzer/dart/ast/visitor.dart';
 import 'package:analyzer/dart/constant/value.dart';
 import 'package:analyzer/dart/element/element.dart';
+import 'package:analyzer/dart/element/type.dart';
 import 'package:path/path.dart' as p;
 
 import 'analyzer_graph_index.dart';
@@ -125,6 +126,19 @@ final class _RouteScan {
   /// base·동사 설정이 다시 쓰인 dio·BaseOptions 변수다.
   final dioMutated = <Element>{};
 
+  /// `x.options.baseUrl =`처럼 설정 쓰기가 거쳐 간 dio·BaseOptions 변수다
+  /// ([dioMutated]는 변수 자체를 다시 대입한 것도 담는다).
+  final dioConfigWritten = <Element>{};
+
+  /// `Dio(options)`에 인자로 넘긴 횟수다. 두 dio가 같은 BaseOptions 객체를 쓰면
+  /// 한쪽의 `dio.options` 쓰기가 다른 쪽도 바꾼다.
+  final optionsUses = <Element, int>{};
+
+  /// 새 `Dio(…)`·`BaseOptions(…)` 생성식이 아닌 값이 한 번이라도 담긴 dio·
+  /// BaseOptions 변수다(별칭·주입받은 필드·매개변수). 이런 변수를 거친 설정
+  /// 쓰기는 어느 객체를 바꾸는지 모른다.
+  final dioShared = <Element>{};
+
   /// 누구의 것인지 모르는 dio 설정 쓰기가 있었다 — 모든 리터럴 base를 버린다.
   var dioGlobalUnknown = false;
 
@@ -141,24 +155,33 @@ final class _RouteScan {
   var generatedUnscanned = 0;
 
   /// 전역 사전 조사: 값 선언, dio 설정 쓰기, 요청 재작성, retrofit base 재정의.
+  ///
+  /// [includeTests]가 거짓이면 테스트 유닛의 쓰기는 보지 않는다 — 출력에서 뺀
+  /// 테스트가 제품 호출의 base·동사를 바꾸면 안 된다. 값 선언은 제품 코드가
+  /// 참조할 수 있어 모든 유닛에서 모은다.
   void prepare(List<ResolvedUnitResult> units) {
     for (final unit in units) {
       declarations.collect(unit.unit);
     }
     for (final unit in units) {
       if (_isGenerated(unit.path)) continue;
+      if (!includeTests && _isTestUnit(unit.path)) continue;
       unit.unit.accept(_Prepass(this));
     }
+    // 별칭·주입받은 변수를 거친 쓰기는 누구의 것인지 모른다 — 모든 리터럴
+    // base를 버린다.
+    if (dioConfigWritten.any(dioShared.contains)) dioGlobalUnknown = true;
+  }
+
+  bool _isTestUnit(String path) {
+    final rootRelative = p.posix.joinAll(p.split(p.relative(path, from: root)));
+    return rootRelative.startsWith('test/') ||
+        rootRelative.startsWith('integration_test/');
   }
 
   /// 유닛 하나에서 사실을 모은다.
   void scanUnit(ResolvedUnitResult unit) {
-    final rootRelative = p.posix.joinAll(
-      p.split(p.relative(unit.path, from: root)),
-    );
-    final test =
-        rootRelative.startsWith('test/') ||
-        rootRelative.startsWith('integration_test/');
+    final test = _isTestUnit(unit.path);
     if (test && !includeTests) return;
     _countUnresolvedImports(unit.unit);
     if (_isGenerated(unit.path)) {
@@ -277,8 +300,12 @@ final class _RouteScan {
       if (rewriteSites > 0)
         'url-rewrite-interceptors: $rewriteSites site(s) rewrite dio '
             'RequestOptions ${_breakdown(rewrites)}; dio and retrofit.dart '
-            'calls lose literal bases, rewritten paths become dynamic and '
-            'rewritten methods become methodDynamic',
+            'calls lose literal bases, rewritten paths become dynamic without '
+            'a prefix or authority and rewritten methods become methodDynamic',
+      if (resolver.budgetExceeded > 0)
+        'route-value-budget: ${resolver.budgetExceeded} URL expression(s) '
+            'expand past the resolver budget (declarations that interpolate '
+            'each other repeatedly); they are dynamic facts',
       if (unresolvedWrappers.isNotEmpty)
         'http-wrapper-unresolved: ${unresolvedWrappers.length} declared dart '
             'wrapper(s) matched no call (${unresolvedWrappers.join(', ')}); '
@@ -460,12 +487,93 @@ final class _Prepass extends RecursiveAstVisitor<void> {
     if (_insideFreshCascade(node)) return;
     final variable = referencedVariable(target);
     // Dio 하위 타입 안의 `options` 필드처럼 라이브러리 필드면 어느 인스턴스인지
-    // 모른다.
-    if (variable == null || isFromPackage(variable, 'dio')) {
+    // 모른다. 매개변수로 받은 객체도 호출자가 넘긴 어느 인스턴스인지 모른다.
+    if (variable == null ||
+        variable is FormalParameterElement ||
+        isFromPackage(variable, 'dio')) {
       scan.dioGlobalUnknown = true;
     } else {
       scan.dioMutated.add(variable);
+      scan.dioConfigWritten.add(variable);
     }
+  }
+
+  /// dio·BaseOptions 타입 변수 [variable]에 [value]가 담긴다. 새 생성식이 아니면
+  /// 다른 변수와 같은 객체를 가리킬 수 있다.
+  void _define(Element? variable, Expression? value) {
+    if (variable is! VariableElement || !_isDioConfigType(variable.type)) {
+      return;
+    }
+    if (value == null || !_isFreshCreation(value)) {
+      scan.dioShared.add(variable);
+    }
+  }
+
+  bool _isDioConfigType(DartType type) {
+    final element = type.element;
+    return element is InterfaceElement &&
+        hasPackageSupertype(element, 'dio', const {'Dio', 'BaseOptions'});
+  }
+
+  /// 새 객체를 만드는 식(`Dio(…)`, `BaseOptions(…)`, 그 cascade)이나 null이다.
+  bool _isFreshCreation(Expression value) {
+    final node = value.unParenthesized;
+    if (node is NullLiteral || node is InstanceCreationExpression) return true;
+    return node is CascadeExpression &&
+        node.target.unParenthesized is InstanceCreationExpression;
+  }
+
+  @override
+  void visitVariableDeclaration(VariableDeclaration node) {
+    final initializer = node.initializer;
+    // 초기식 없는 선언은 뒤의 대입·생성자가 값을 정한다(그쪽에서 판정한다).
+    if (initializer != null) {
+      _define(node.declaredFragment?.element, initializer);
+    }
+    super.visitVariableDeclaration(node);
+  }
+
+  @override
+  void visitFieldFormalParameter(FieldFormalParameter node) {
+    final parameter = node.declaredFragment?.element;
+    _define(
+      parameter is FieldFormalParameterElement ? parameter.field : null,
+      null,
+    );
+    super.visitFieldFormalParameter(node);
+  }
+
+  @override
+  void visitConstructorFieldInitializer(ConstructorFieldInitializer node) {
+    _define(node.fieldName.element, node.expression);
+    super.visitConstructorFieldInitializer(node);
+  }
+
+  @override
+  void visitForEachPartsWithIdentifier(ForEachPartsWithIdentifier node) {
+    _define(_variableOf(node.identifier.element), null);
+    super.visitForEachPartsWithIdentifier(node);
+  }
+
+  @override
+  void visitAssignedVariablePattern(AssignedVariablePattern node) {
+    _define(node.element, null);
+    super.visitAssignedVariablePattern(node);
+  }
+
+  @override
+  void visitDeclaredVariablePattern(DeclaredVariablePattern node) {
+    _define(node.declaredFragment?.element, null);
+    super.visitDeclaredVariablePattern(node);
+  }
+
+  Element? _variableOf(Element? element) {
+    final base = element?.baseElement;
+    return switch (base) {
+      SetterElement() => base.variable,
+      GetterElement() => base.variable,
+      _ => base,
+    };
   }
 
   /// `Dio()..options.baseUrl = …`처럼 새 객체의 초기 설정인지다.
@@ -479,10 +587,9 @@ final class _Prepass extends RecursiveAstVisitor<void> {
     final written = node.writeElement?.baseElement;
     final variable = written is SetterElement ? written.variable : written;
     if (variable is! VariableElement) return;
-    final type = variable.type.element;
-    if (type is InterfaceElement &&
-        hasPackageSupertype(type, 'dio', const {'Dio', 'BaseOptions'})) {
+    if (_isDioConfigType(variable.type)) {
       scan.dioMutated.add(variable);
+      _define(variable, node.rightHandSide);
     }
   }
 
@@ -516,6 +623,13 @@ final class _Prepass extends RecursiveAstVisitor<void> {
     final type = node.constructorName.element?.enclosingElement;
     final service = passesBase && type != null ? _retrofitService(type) : null;
     if (service != null) scan.retrofitOverridden.add(service);
+    if (hasPackageSupertype(type, 'dio', const {'Dio'})) {
+      final options = _positional(node.argumentList, 0);
+      final shared = options == null ? null : referencedVariable(options);
+      if (shared != null) {
+        scan.optionsUses.update(shared, (n) => n + 1, ifAbsent: () => 1);
+      }
+    }
     super.visitInstanceCreationExpression(node);
   }
 }
@@ -643,7 +757,7 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
   (ComposedRoute, bool)? _uriRoute(Expression expression) {
     final node = _followUri(expression.unParenthesized, 0);
     if (node is MethodInvocation && _isUriStatic(node, {'parse', 'tryParse'})) {
-      final source = _positional(node.argumentList, 0);
+      final source = _wholeUriSource(node);
       if (source == null) return null;
       final resolved = scan.resolver.resolve(source);
       return (
@@ -673,6 +787,13 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
         ? node
         : _followUri(initializer.unParenthesized, depth + 1);
   }
+
+  /// `Uri.parse(source)`의 문자열 인자다. `start`·`end` 구간 인자가 있으면
+  /// 문자열의 일부만 읽으므로 전체를 URL로 주장하지 않는다(null).
+  Expression? _wholeUriSource(MethodInvocation node) =>
+      node.argumentList.arguments.length == 1
+      ? _positional(node.argumentList, 0)
+      : null;
 
   bool _isUriStatic(MethodInvocation node, Set<String> names) {
     final element = node.methodName.element;
@@ -779,7 +900,7 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
     if (!name.endsWith('Uri')) return scan.resolver.resolve(argument);
     final node = _followUri(argument.unParenthesized, 0);
     if (node is MethodInvocation && _isUriStatic(node, {'parse', 'tryParse'})) {
-      final source = _positional(node.argumentList, 0);
+      final source = _wholeUriSource(node);
       return source == null ? null : scan.resolver.resolve(source);
     }
     return null;
@@ -789,12 +910,10 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
     if (parts == null) return const ComposedRoute.dynamicRoute();
     final effective = scan.rewrites.containsKey('baseUrl') ? null : base;
     final composed = composeRoute(parts, DioJoin(effective));
-    if (!scan.rewrites.containsKey('path') || composed.dynamic) return composed;
-    return ComposedRoute.dynamicRoute(
-      channelPrefix: composed.template,
-      pathAnchor: composed.pathAnchor,
-      authority: composed.authority,
-    );
+    if (!scan.rewrites.containsKey('path')) return composed;
+    // 다시 쓴 경로는 절대 URL일 수도 있다 — 원래 경로·host가 공통 접두사라는
+    // 근거가 없으므로 접두사와 authority를 싣지 않는다.
+    return ComposedRoute.dynamicRoute(limitation: composed.limitation);
   }
 
   /// `request`의 동사다. `Options(method:)` 리터럴을 대문자로 바꾼 값(dio
@@ -802,7 +921,10 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
   String? _dioRequestVerb(MethodInvocation node, _DioReceiver receiver) {
     final options = _named(node.argumentList, 'options')?.unParenthesized;
     if (options == null) return receiver.method;
-    if (options is! InstanceCreationExpression) return null;
+    if (options is! InstanceCreationExpression ||
+        !_constructs(options, const {'Options'})) {
+      return null;
+    }
     final method = _named(options.argumentList, 'method');
     if (method == null) return receiver.method;
     final literal = scan.resolver.resolve(method).literal?.toUpperCase();
@@ -845,12 +967,10 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
     var core = creation;
     final cascade = creation is CascadeExpression ? creation : null;
     if (cascade != null) core = cascade.target.unParenthesized;
+    // 프로젝트의 하위 타입 생성자는 인자를 그대로 넘긴다는 보장이 없다 —
+    // package:dio가 선언한 생성자만 읽는다.
     if (core is! InstanceCreationExpression ||
-        !hasPackageSupertype(
-          core.constructorName.element?.enclosingElement,
-          'dio',
-          const {'Dio'},
-        )) {
+        !_constructs(core, const {'Dio', 'DioForNative', 'DioForBrowser'})) {
       return (base: null, method: null);
     }
     var options = _baseOptions(_positional(core.argumentList, 0));
@@ -891,11 +1011,19 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
     final variable = referencedVariable(node);
     if (variable != null) {
       if (scan.dioMutated.contains(variable)) return _OptionsValue.unknown;
+      // 여러 dio가 나눠 쓰는 options는 어느 dio의 설정 쓰기로도 바뀐다.
+      if ((scan.optionsUses[variable] ?? 0) > 1 &&
+          scan.dioConfigWritten.isNotEmpty) {
+        return _OptionsValue.unknown;
+      }
       final initializer = scan.resolver.initializerOf(node, variable);
       if (initializer == null) return _OptionsValue.unknown;
       node = initializer.unParenthesized;
     }
-    if (node is! InstanceCreationExpression) return _OptionsValue.unknown;
+    if (node is! InstanceCreationExpression ||
+        !_constructs(node, const {'BaseOptions'})) {
+      return _OptionsValue.unknown;
+    }
     final base = _named(node.argumentList, 'baseUrl');
     final method = _named(node.argumentList, 'method');
     final methodLiteral = method == null
@@ -905,6 +1033,14 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
       base == null ? null : scan.resolver.resolve(base).literal,
       methodLiteral == null ? null : _verb(methodLiteral),
     );
+  }
+
+  /// [node]가 package:dio가 선언한 [names] 타입의 생성자 호출인지다.
+  bool _constructs(InstanceCreationExpression node, Set<String> names) {
+    final type = node.constructorName.element?.enclosingElement;
+    return type != null &&
+        isFromPackage(type, 'dio') &&
+        names.contains(type.name);
   }
 
   String? _verb(String literal) {
@@ -1050,8 +1186,11 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
     if (element is FieldElement && element.isEnumConstant) {
       return EnumCaseArgumentValue(element.name ?? '');
     }
+    // 다시 대입할 수 있는 static 필드는 이름이 같아도 값이 그 case라는 보장이
+    // 없다 — const·final만 case 이름으로 읽는다.
     if (element is FieldElement &&
         element.isStatic &&
+        (element.isConst || (element.isFinal && !element.isLate)) &&
         wrapper.methodEnum.containsKey(element.name)) {
       return EnumCaseArgumentValue(element.name!);
     }

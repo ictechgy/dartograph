@@ -4512,8 +4512,8 @@ constructor is named "new". symbol.usr is the enclosing declaration's
 dartograph id, the same id space as impact on the same <package-root>.
 Unproven paths, verbs and identities stay dynamic facts or limitations
 (route-call-coverage, ambiguous-base-join, url-rewrite-interceptors,
-http-wrapper-unresolved, http-wrapper-undeclared, generated-client-unscanned,
-missing-route-usrs). Test sources (test/, integration_test/) are excluded
+route-value-budget, http-wrapper-unresolved, http-wrapper-undeclared,
+generated-client-unscanned, missing-route-usrs). Test sources (test/, integration_test/) are excluded
 unless --include-tests marks those facts testSource. Literal URLs lose
 userinfo, query and fragment, and high-entropy or webhook segments are masked.
 

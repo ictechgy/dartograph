@@ -108,7 +108,9 @@ Future<void> run() => dio.get('/users');
     });
     final fact = result.facts.single;
     expect(fact['dynamic'], isTrue);
-    expect(fact['channelPrefix'], '/v1/users');
+    // 다시 쓴 경로는 절대 URL일 수도 있어 원래 경로·host를 접두사로 싣지 않는다.
+    expect(fact.containsKey('channelPrefix'), isFalse);
+    expect(fact.containsKey('authority'), isFalse);
     expect(
       result.limitations.single,
       startsWith('url-rewrite-interceptors: 1 site(s) rewrite dio'),
