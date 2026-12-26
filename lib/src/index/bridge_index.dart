@@ -357,6 +357,9 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   /// 스코프에서 찾은 변수는 그 함수가 캡처한 것이다.
   final List<int> _nestedBases = [];
 
+  /// 가장 바깥 함수에 들어올 때의 채널 상태다 — 선언 수준에서 고정된 값이다.
+  _ChannelState? _stableChannels;
+
   /// 지금 가장 바깥 함수 본문 어디서든 다시 대입되는 이름이다.
   Set<String> _assignedInFunction = const {};
 
@@ -465,6 +468,9 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   /// 초기식 없는 MethodChannel 필드는 선언 안의 쓰기가 채널 생성식 하나뿐이면
   /// 그 값을 등록한다(`late final ch;` + 생성자의 `ch = MethodChannel(…)`,
   /// 생성자 초기자 `: ch = MethodChannel(…)`). 읽을 수 있는 값이 그것뿐이다.
+  /// 그 생성식은 쓰기 위치가 아니라 선언 본문 스코프에서 해석하므로, 인자가 본문
+  /// 어딘가의 매개변수·지역 변수와 같은 이름을 쓰면 승격하지 않는다 —
+  /// `C(String name) : ch = MethodChannel(name)`의 `name`은 최상위 상수가 아니다.
   void _prescanFields(List<ClassMember> members) {
     final variables = <VariableDeclaration>[];
     for (final field in members.whereType<FieldDeclaration>()) {
@@ -493,8 +499,11 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
       } else if (!_assignedNames.fields.contains(name) &&
           !enclosing.shadowed.contains(name)) {
         final writes = enclosing.writes[name];
-        final channel = writes != null && writes.length == 1
-            ? _channelCreatedBy(writes.single)
+        final write = writes != null && writes.length == 1
+            ? writes.single
+            : null;
+        final channel = write != null && !_readsNames(write, enclosing.shadowed)
+            ? _channelCreatedBy(write)
             : null;
         if (channel != null) _channelScopes.last[name] = channel;
       }
@@ -508,6 +517,14 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
         }
       }
     }
+  }
+
+  /// [node] 안의 식별자 가운데 [names]에 든 이름이 있는지다.
+  static bool _readsNames(AstNode node, Set<String> names) {
+    if (names.isEmpty) return false;
+    final finder = _IdentifierNames();
+    node.accept(finder);
+    return finder.names.any(names.contains);
   }
 
   @override
@@ -546,77 +563,213 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   }
 
   @override
-  void visitForStatement(ForStatement node) {
-    _visitLoop(node, () {
-      _pushScope();
-      try {
-        final parts = node.forLoopParts;
-        if (parts is ForEachPartsWithDeclaration) {
-          _declare(parts.loopVariable.name.lexeme);
-        }
-        super.visitForStatement(node);
-      } finally {
-        _popScope();
-      }
-    });
-  }
+  void visitForStatement(ForStatement node) => _visitFor(
+    node,
+    node.forLoopParts,
+    node.body,
+    () => super.visitForStatement(node),
+  );
 
   @override
-  void visitForElement(ForElement node) {
-    _visitLoop(node, () {
-      _pushScope();
-      try {
-        final parts = node.forLoopParts;
-        if (parts is ForEachPartsWithDeclaration) {
-          _declare(parts.loopVariable.name.lexeme);
-        }
-        super.visitForElement(node);
-      } finally {
-        _popScope();
+  void visitForElement(ForElement node) => _visitFor(
+    node,
+    node.forLoopParts,
+    node.body,
+    () => super.visitForElement(node),
+  );
+
+  /// `for` 하나를 방문한다. `for (init; cond; update)`는 실행 순서대로 본다:
+  /// 초기화는 한 번, 그 뒤 조건·본문·갱신식이 반복된다. AST 순서대로 보면 갱신식의
+  /// 대입이 첫 반복의 본문보다 먼저 반영된다. 본문은 루프 진입 상태와 갱신식 뒤
+  /// 상태 양쪽에서 도달하므로, 반복되는 부분에서 다시 대입되는 이름은 본문 앞에서
+  /// 미상으로 내린다([_visitLoop]).
+  void _visitFor(
+    AstNode loop,
+    ForLoopParts parts,
+    AstNode body,
+    void Function() visitChildren,
+  ) {
+    _pushScope();
+    try {
+      if (parts is! ForParts) {
+        _visitLoop([loop], () {
+          if (parts is ForEachPartsWithDeclaration) {
+            _declare(parts.loopVariable.name.lexeme);
+          }
+          visitChildren();
+        });
+        return;
       }
-    });
+      switch (parts) {
+        case ForPartsWithDeclarations():
+          parts.variables.accept(this);
+        case ForPartsWithExpression():
+          parts.initialization?.accept(this);
+        case ForPartsWithPattern():
+          parts.variables.accept(this);
+      }
+      final condition = parts.condition;
+      _visitLoop([?condition, body, ...parts.updaters], () {
+        condition?.accept(this);
+        body.accept(this);
+        parts.updaters.accept(this);
+      });
+    } finally {
+      _popScope();
+    }
   }
 
   @override
   void visitWhileStatement(WhileStatement node) {
-    _visitLoop(node, () => super.visitWhileStatement(node));
+    _visitLoop([node], () => super.visitWhileStatement(node));
   }
 
   @override
   void visitDoStatement(DoStatement node) {
-    _visitLoop(node, () => super.visitDoStatement(node));
+    _visitLoop([node], () => super.visitDoStatement(node));
   }
 
   /// 루프 하나를 방문한다. 본문 뒤쪽의 대입은 다음 반복의 앞쪽 사용에 닿으므로,
-  /// 루프 안에서 다시 대입되는 이름은 본문을 보기 전에 미상으로 내린다. 루프
-  /// 뒤에는 루프가 바꾸지 않은 값만 남긴다(본문이 한 번도 돌지 않을 수 있다).
-  void _visitLoop(AstNode loop, void Function() visitChildren) {
-    final assigned = _AssignedNames();
-    loop.accept(assigned);
-    for (final name in assigned.bare) {
+  /// 반복되는 부분([repeated])에서 다시 대입되는 이름은 본문을 보기 전에 미상으로
+  /// 내린다(bare 이름과 `this.x`). 루프 뒤에는 루프가 바꾸지 않은 값만 남긴다
+  /// (본문이 한 번도 돌지 않을 수 있다).
+  void _visitLoop(List<AstNode> repeated, void Function() visitChildren) {
+    final assigned = _FunctionAssignments();
+    for (final node in repeated) {
+      node.accept(assigned);
+    }
+    for (final name in assigned.anywhere) {
       _assignChannel(name, null);
       _assignAuxChannel(name, null);
+    }
+    for (final name in assigned.onThis) {
+      _assignField(name, null);
+      _assignAuxField(name, null);
     }
     final before = _snapshotChannels();
     visitChildren();
     _restoreUnchangedChannels(before);
   }
 
+  /// `try` 하나를 방문한다.
+  ///
+  /// 예외는 본문 어느 지점에서든 날 수 있다 — catch 절은 본문이 바꾸지 않은 값만
+  /// 믿고 시작한다. `try` 뒤에는 본문이 끝까지 돈 경로와 각 catch 절이 끝난 경로가
+  /// 모두 닿으므로 그 상태들이 같은 값만 남긴다(catch 절의 대입을 버리면 예외
+  /// 경로의 채널이 사라진다). finally는 본문·catch 어느 지점에서든 들어오므로 그
+  /// 모두가 바꾸지 않은 값에서 시작하고, finally가 바꾼 이름은 그 결과를 따른다.
   @override
   void visitTryStatement(TryStatement node) {
-    // 예외는 본문 어느 지점에서든 날 수 있다 — catch·finally와 그 뒤에서는
-    // 본문이 바꾸지 않은 값만 믿는다.
     final before = _snapshotChannels();
     node.body.accept(this);
+    final bodyExit = _snapshotChannels();
     _restoreUnchangedChannels(before);
-    final afterBody = _snapshotChannels();
+    final catchEntry = _snapshotChannels();
+    final exits = [bodyExit];
+    // 본문과 모든 catch 절이 바꾸지 않은 값이다(finally의 시작 상태).
+    var untouched = catchEntry;
     for (final clause in node.catchClauses) {
-      _restoreChannels(afterBody);
+      _restoreChannels(catchEntry);
       clause.accept(this);
+      exits.add(_snapshotChannels());
+      _restoreUnchangedChannels(untouched);
+      untouched = _snapshotChannels();
     }
-    _restoreChannels(afterBody);
-    node.finallyBlock?.accept(this);
-    _restoreUnchangedChannels(before);
+    _restoreChannels(exits.first);
+    for (final exit in exits.skip(1)) {
+      _joinChannels(_snapshotChannels(), exit);
+    }
+    final finallyBlock = node.finallyBlock;
+    if (finallyBlock == null) return;
+    final joined = _snapshotChannels();
+    _restoreChannels(untouched);
+    finallyBlock.accept(this);
+    _overlayChanges(base: joined, from: untouched);
+  }
+
+  /// `switch` 식의 각 arm은 하나만 실행된다 — 한 arm의 대입을 다음 arm이나 식
+  /// 뒤의 값으로 믿지 않는다.
+  @override
+  void visitSwitchExpression(SwitchExpression node) {
+    node.expression.accept(this);
+    // 식은 빠짐없이 arm 하나를 고른다 — 어느 arm도 돌지 않는 경로는 없다.
+    _visitAlternatives([
+      for (final member in node.cases) () => member.accept(this),
+    ], mayRunNone: false);
+  }
+
+  /// collection `if`도 문장 `if`와 같이 한쪽만 실행된다.
+  @override
+  void visitIfElement(IfElement node) {
+    node.expression.accept(this);
+    node.caseClause?.accept(this);
+    _visitAlternatives([
+      () => node.thenElement.accept(this),
+      () => node.elseElement?.accept(this),
+    ], mayRunNone: false);
+  }
+
+  /// `a && b`·`a || b`·`a ?? b`의 오른쪽은 실행되지 않을 수 있다.
+  @override
+  void visitBinaryExpression(BinaryExpression node) {
+    final operator = node.operator.lexeme;
+    if (operator != '&&' && operator != '||' && operator != '??') {
+      super.visitBinaryExpression(node);
+      return;
+    }
+    node.leftOperand.accept(this);
+    _visitAlternatives([() => node.rightOperand.accept(this)]);
+  }
+
+  /// 지금 상태에서 [alternatives] 가운데 하나만 실행되는 갈래를 방문하고, 모든
+  /// 갈래가 같은 값만 남긴다. [mayRunNone]이면 어느 갈래도 실행되지 않는 경로
+  /// (지금 상태 그대로)도 합친다.
+  void _visitAlternatives(
+    List<void Function()> alternatives, {
+    bool mayRunNone = true,
+  }) {
+    final entry = _snapshotChannels();
+    final exits = [if (mayRunNone) entry];
+    for (final visit in alternatives) {
+      _restoreChannels(entry);
+      visit();
+      exits.add(_snapshotChannels());
+    }
+    _restoreChannels(exits.first);
+    for (final exit in exits.skip(1)) {
+      _joinChannels(_snapshotChannels(), exit);
+    }
+  }
+
+  /// 호출·`await` 뒤에는 이 함수가 대입해 둔 필드·최상위 변수의 값을 믿지 않는다.
+  ///
+  /// `ch = a; update(); ch.invokeMethod(…)`에서 `update()`가 `ch`를 다시 쓸 수
+  /// 있고, `await` 동안에는 다른 코드가 돈다. 함수에 들어올 때의 값(초기식·단일
+  /// 쓰기로 고정된 값, [_stableChannels])은 다른 쓰기가 없다는 것이 이미 입증돼
+  /// 그대로 둔다. 지역 변수는 호출이 바꾸지 못한다(안쪽 함수의 캡처 쓰기는
+  /// [_trusted]가 막는다).
+  void _forgetFieldWritesAcrossCall() {
+    final stable = _stableChannels;
+    final base = _localBase;
+    if (stable == null || base == null) return;
+    for (var index = 0; index < base; index++) {
+      final method = stable.method[index];
+      _channelScopes[index].removeWhere((name, value) => method[name] != value);
+      final aux = stable.aux[index];
+      _auxChannelScopes[index].removeWhere((name, value) => aux[name] != value);
+    }
+  }
+
+  @override
+  void visitAwaitExpression(AwaitExpression node) {
+    super.visitAwaitExpression(node);
+    _forgetFieldWritesAcrossCall();
+  }
+
+  @override
+  void visitFunctionExpressionInvocation(FunctionExpressionInvocation node) {
+    super.visitFunctionExpressionInvocation(node);
+    _forgetFieldWritesAcrossCall();
   }
 
   @override
@@ -691,6 +844,7 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
       final assignments = _FunctionAssignments();
       body.accept(assignments);
       _localBase = _channelScopes.length - 1;
+      _stableChannels = saved;
       _assignedInFunction = assignments.anywhere;
       _assignedInNested = assignments.nested;
     } else {
@@ -705,6 +859,7 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
     } finally {
       if (outermost) {
         _localBase = null;
+        _stableChannels = null;
         _assignedInFunction = savedAssigned;
         _assignedInNested = savedNested;
       } else {
@@ -743,18 +898,9 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   @override
   void visitSwitchStatement(SwitchStatement node) {
     node.expression.accept(this);
-    final condition = _snapshotChannels();
-    final states = [condition];
-    for (final member in node.members) {
-      _restoreChannels(condition);
-      member.accept(this);
-      states.add(_snapshotChannels());
-    }
-    _restoreChannels(states.first);
-    for (final state in states.skip(1)) {
-      final current = _snapshotChannels();
-      _joinChannels(current, state);
-    }
+    _visitAlternatives([
+      for (final member in node.members) () => member.accept(this),
+    ]);
   }
 
   @override
@@ -798,6 +944,8 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
 
   @override
   void visitAssignmentExpression(AssignmentExpression node) {
+    // 우변(안의 호출 포함)이 먼저 실행되고 그 뒤에 쓴다.
+    super.visitAssignmentExpression(node);
     final left = node.leftHandSide;
     if (node.operator.lexeme == '=') {
       if (left is SimpleIdentifier) {
@@ -828,31 +976,37 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
       );
       if (owner <= 0) _invalidatedRootStrings.add(assignedConstant);
     }
-    super.visitAssignmentExpression(node);
   }
 
   @override
   void visitMethodInvocation(MethodInvocation node) {
     final type = node.methodName.name;
-    if (_isUnresolvedFlutterConstructor(node, type)) {
+    // 채널 생성자와, 채널로 입증된 수신자의 호출(`ch.invokeMethod`·`send`·
+    // `receiveBroadcastStream`)은 Flutter의 코드다 — 동기적으로 프로젝트 코드를
+    // 불러 필드를 다시 쓰지 않는다.
+    var flutterCall = _isUnresolvedFlutterConstructor(node, type);
+    if (flutterCall) {
       _recordChannelConstruction(node, type, node.argumentList);
     } else if (!_auxMode && _methodInvocationNames.contains(type)) {
-      _recordMethodInvocation(node);
+      flutterCall = _recordMethodInvocation(node);
     } else if (messages && type == 'send') {
-      _recordMessageSend(node);
+      flutterCall = _recordMessageSend(node);
     } else if (events && type == 'receiveBroadcastStream') {
-      _recordStreamListen(node);
+      flutterCall = _recordStreamListen(node);
     }
     super.visitMethodInvocation(node);
+    if (!flutterCall) _forgetFieldWritesAcrossCall();
   }
 
   @override
   void visitInstanceCreationExpression(InstanceCreationExpression node) {
     final type = node.constructorName.type.name.lexeme;
-    if (_isFlutterConstructor(node, type)) {
+    final constructs = _isFlutterConstructor(node, type);
+    if (constructs) {
       _recordChannelConstruction(node, type, node.argumentList);
     }
     super.visitInstanceCreationExpression(node);
+    if (!constructs) _forgetFieldWritesAcrossCall();
   }
 
   void _recordStringConstant(VariableDeclaration declaration) {
@@ -910,23 +1064,24 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
     if (fact != null) facts.add(fact);
   }
 
-  void _recordMethodInvocation(MethodInvocation node) {
+  /// 수신자가 채널로 입증됐는지를 돌려준다.
+  bool _recordMethodInvocation(MethodInvocation node) {
     final target = node.realTarget;
     final arguments = node.argumentList.arguments;
     if (arguments.isEmpty) {
       invalidMethodInvocations++;
-      return;
+      return false;
     }
     if (target == null) {
       unresolvedReceiverInvocations++;
-      return;
+      return false;
     }
     final channel = target is SimpleIdentifier
         ? _channel(named: target.name)
         : _channelCreatedBy(target);
     if (channel == null) {
       unresolvedReceiverInvocations++;
-      return;
+      return false;
     }
     final method = _bridgeName(arguments.first);
     if (method.dynamic) dynamicMethodNames++;
@@ -939,20 +1094,22 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
       dynamic: channel.dynamic || method.dynamic,
     );
     if (fact != null) facts.add(fact);
+    return true;
   }
 
-  void _recordMessageSend(MethodInvocation node) {
+  /// 수신자가 채널로 입증됐는지를 돌려준다.
+  bool _recordMessageSend(MethodInvocation node) {
     final target = node.realTarget;
     if (target == null) {
       unresolvedAuxCalls++;
-      return;
+      return false;
     }
     final channel = target is SimpleIdentifier
         ? _auxChannel(named: target.name)
         : _auxChannelCreatedBy(target);
     if (channel == null) {
       unresolvedAuxCalls++;
-      return;
+      return false;
     }
     final fact = _fact(
       node,
@@ -963,22 +1120,23 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
       channelPrefix: channel.channelPrefix,
     );
     if (fact != null) facts.add(fact);
+    return true;
   }
 
   /// `channel.receiveBroadcastStream(…)` 호출을 `stream-listen` 사실로 남긴다.
   /// 수신자가 EventChannel로 입증되지 않으면 사실 대신 한계 계수만 센다.
-  void _recordStreamListen(MethodInvocation node) {
+  bool _recordStreamListen(MethodInvocation node) {
     final target = node.realTarget;
     if (target == null) {
       unresolvedAuxCalls++;
-      return;
+      return false;
     }
     final channel = target is SimpleIdentifier
         ? _auxChannel(named: target.name)
         : _auxChannelCreatedBy(target);
     if (channel == null) {
       unresolvedAuxCalls++;
-      return;
+      return false;
     }
     final fact = _fact(
       node,
@@ -989,6 +1147,7 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
       channelPrefix: channel.channelPrefix,
     );
     if (fact != null) facts.add(fact);
+    return true;
   }
 
   _BridgeName? _channelCreatedBy(AstNode? expression) {
@@ -1212,6 +1371,35 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
     ]);
   }
 
+  /// 지금 상태에서 [from] 이후 바뀐 이름은 지금 값을(없으면 미상), 바뀌지 않은
+  /// 이름은 [base]의 값을 남긴다.
+  void _overlayChanges({
+    required _ChannelState base,
+    required _ChannelState from,
+  }) {
+    _replaceScopes(_auxChannelScopes, [
+      for (var index = 0; index < base.aux.length; index++)
+        _overlaid(base.aux[index], from.aux[index], _auxChannelScopes[index]),
+    ]);
+    _replaceScopes(_channelScopes, [
+      for (var index = 0; index < base.method.length; index++)
+        _overlaid(
+          base.method[index],
+          from.method[index],
+          _channelScopes[index],
+        ),
+    ]);
+  }
+
+  static Map<String, _BridgeName> _overlaid(
+    Map<String, _BridgeName> base,
+    Map<String, _BridgeName> from,
+    Map<String, _BridgeName> current,
+  ) => {
+    for (final name in {...base.keys, ...from.keys, ...current.keys})
+      name: ?(current[name] == from[name] ? base[name] : current[name]),
+  };
+
   static Map<String, _BridgeName> _agreed(
     Map<String, _BridgeName> left,
     Map<String, _BridgeName> right,
@@ -1411,6 +1599,9 @@ class _FunctionAssignments extends RecursiveAstVisitor<void> {
   /// 안쪽 함수 본문에서 다시 대입되는 이름이다.
   final Set<String> nested = {};
 
+  /// `this.x =`로 다시 대입되는 필드 이름이다([anywhere]에도 든다).
+  final Set<String> onThis = {};
+
   var _depth = 0;
 
   void _write(String name) {
@@ -1432,6 +1623,7 @@ class _FunctionAssignments extends RecursiveAstVisitor<void> {
       _write(left.name);
     } else if (left is PropertyAccess && left.target is ThisExpression) {
       _write(left.propertyName.name);
+      onThis.add(left.propertyName.name);
     }
     super.visitAssignmentExpression(node);
   }
@@ -1446,6 +1638,17 @@ class _FunctionAssignments extends RecursiveAstVisitor<void> {
   void visitForEachPartsWithIdentifier(ForEachPartsWithIdentifier node) {
     _write(node.identifier.name);
     super.visitForEachPartsWithIdentifier(node);
+  }
+}
+
+/// 식 안의 식별자 이름을 모은다.
+class _IdentifierNames extends RecursiveAstVisitor<void> {
+  final Set<String> names = {};
+
+  @override
+  void visitSimpleIdentifier(SimpleIdentifier node) {
+    names.add(node.name);
+    super.visitSimpleIdentifier(node);
   }
 }
 

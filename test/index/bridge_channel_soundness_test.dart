@@ -13,14 +13,25 @@ void main() {
         '${fact['method']}@${fact['channel']}',
   ];
 
-  Future<BridgeIndexResult> scan(String body) async {
+  Future<BridgeIndexResult> scan(
+    String body, {
+    bool messages = false,
+    bool events = false,
+  }) async {
     final root = await Directory.systemTemp.createTemp('bridge-sound.');
     addTearDown(() => root.delete(recursive: true));
     await File(
       '${root.path}/channel.dart',
     ).writeAsString("import 'package:flutter/services.dart';\n$body");
-    return indexBridges(root.path);
+    return indexBridges(root.path, messages: messages, events: events);
   }
+
+  // 보조 채널 사실(`message-send`·`stream-listen`)의 채널 이름이다.
+  List<Object?> auxChannels(BridgeIndexResult result) => [
+    for (final fact in result.facts)
+      if (fact['kind'] == 'message-send' || fact['kind'] == 'stream-listen')
+        fact['channel'],
+  ];
 
   Matcher unresolved(int count) => contains(
     startsWith('unresolved-receiver-invocations: $count invokeMethod call'),
@@ -334,5 +345,350 @@ class Injected {
         expect(result.limitations, unresolved(2));
       },
     );
+
+    test(
+      'a single write is read in the scope of the write, not of the class',
+      () async {
+        final result = await scan('''
+const name = 'top';
+const fixed = 'fixed';
+
+class ByInitializer {
+  ByInitializer(String name) : ch = MethodChannel(name);
+  final MethodChannel ch;
+  void go() => ch.invokeMethod('initializer');
+}
+
+class ByBody {
+  ByBody(String name) {
+    this.ch = MethodChannel(name);
+  }
+  late final MethodChannel ch;
+  void go() => ch.invokeMethod('body');
+}
+
+class ByLocal {
+  late final MethodChannel ch;
+  void init() {
+    const name = 'local';
+    ch = MethodChannel(name);
+  }
+  void go() => ch.invokeMethod('local');
+}
+
+class ByConstant {
+  ByConstant(String other) : ch = MethodChannel(fixed);
+  final MethodChannel ch;
+  void go() => ch.invokeMethod('constant');
+}
+''');
+        // 매개변수·지역 변수에 가려지지 않는 상수만 승격한다.
+        expect(invokes(result), ['constant@fixed']);
+        expect(result.limitations, unresolved(3));
+      },
+    );
+  });
+
+  group('exception paths', () {
+    const body = '''
+void caught() {
+  var ch = MAKE('a');
+  try {
+    throw 1;
+  } catch (_) {
+    ch = MAKE('b');
+  }
+  USE;
+}
+
+void bothAgree() {
+  var ch = MAKE('a');
+  try {
+    ch = MAKE('same');
+  } catch (_) {
+    ch = MAKE('same');
+  }
+  USE;
+}
+
+void insideFinally(void Function() risky) {
+  var ch = MAKE('a');
+  try {
+    risky();
+    ch = MAKE('b');
+  } catch (_) {
+    ch = MAKE('c');
+  } finally {
+    USE;
+  }
+}
+
+void afterFinally(void Function() risky) {
+  var ch = MAKE('a');
+  try {
+    risky();
+  } catch (_) {
+    ch = MAKE('b');
+  } finally {
+    ch = MAKE('final');
+  }
+  USE;
+}
+
+void untouched(void Function() risky) {
+  var ch = MAKE('kept');
+  try {
+    risky();
+  } catch (_) {
+    print('failed');
+  } finally {
+    print('done');
+  }
+  USE;
+}
+''';
+
+    String source(String make, String use) =>
+        body.replaceAll('MAKE', make).replaceAll('USE', use);
+
+    test('MethodChannel', () async {
+      final result = await scan(
+        source('MethodChannel', "ch.invokeMethod('m')"),
+      );
+      expect(invokes(result), ['m@same', 'm@final', 'm@kept']);
+      expect(result.limitations, unresolved(2));
+    });
+
+    test('EventChannel', () async {
+      final result = await scan(
+        source('EventChannel', 'ch.receiveBroadcastStream()'),
+        events: true,
+      );
+      expect(auxChannels(result), ['same', 'final', 'kept']);
+      expect(
+        result.limitations,
+        contains(startsWith('unresolved-stream-listens: 2 ')),
+      );
+    });
+
+    test('BasicMessageChannel', () async {
+      final result = await scan(
+        source('BasicMessageChannel<Object?>', 'ch.send(null)'),
+        messages: true,
+      );
+      expect(auxChannels(result), ['same', 'final', 'kept']);
+      expect(
+        result.limitations,
+        contains(startsWith('unresolved-basic-message-sends: 2 ')),
+      );
+    });
+  });
+
+  group('expressions that may not run', () {
+    test('a switch expression arm does not leak its assignment', () async {
+      final result = await scan('''
+void afterSwitch(int n) {
+  var c = const MethodChannel('s0');
+  final picked = switch (n) {
+    1 => c = const MethodChannel('s1'),
+    _ => null,
+  };
+  c.invokeMethod('after');
+  print(picked);
+}
+
+void insideArm(int n) {
+  var c = const MethodChannel('s0');
+  final picked = switch (n) {
+    1 => c = const MethodChannel('s1'),
+    _ => c.invokeMethod('second-arm'),
+  };
+  print(picked);
+}
+
+void sameInEveryArm(int n) {
+  var c = const MethodChannel('s0');
+  final picked = switch (n) {
+    1 => c = const MethodChannel('all'),
+    _ => c = const MethodChannel('all'),
+  };
+  c.invokeMethod('agreed');
+  print(picked);
+}
+''');
+      expect(invokes(result), ['second-arm@s0', 'agreed@all']);
+      expect(result.limitations, unresolved(1));
+    });
+
+    test('short-circuit operands and collection if are conditional', () async {
+      final result = await scan('''
+void afterAnd(bool x) {
+  var c = const MethodChannel('a');
+  final done = x && (c = const MethodChannel('b')) != null;
+  c.invokeMethod('and');
+  print(done);
+}
+
+void afterIfNull(MethodChannel? given) {
+  var c = const MethodChannel('a');
+  final used = given ?? (c = const MethodChannel('b'));
+  c.invokeMethod('if-null');
+  print(used);
+}
+
+void afterCollectionIf(bool x) {
+  var c = const MethodChannel('a');
+  final made = [if (x) c = const MethodChannel('b')];
+  c.invokeMethod('collection-if');
+  print(made);
+}
+''');
+      expect(invokes(result), isEmpty);
+      expect(result.limitations, unresolved(3));
+    });
+  });
+
+  group('for loop updaters', () {
+    test('run after the body, not before the first iteration', () async {
+      final result = await scan('''
+void updated() {
+  var c = const MethodChannel('first');
+  for (var i = 0; i < 2; i++, c = const MethodChannel('later')) {
+    c.invokeMethod('in-body');
+  }
+  c.invokeMethod('after');
+}
+
+void initialized() {
+  MethodChannel c;
+  for (c = const MethodChannel('init'); ; ) {
+    c.invokeMethod('from-init');
+    break;
+  }
+}
+
+void initializedThenChanged() {
+  MethodChannel c;
+  for (c = const MethodChannel('init'); ; ) {
+    c.invokeMethod('first-or-later');
+    c = const MethodChannel('later');
+  }
+}
+
+class Looping {
+  MethodChannel ch = const MethodChannel('field');
+
+  void run() {
+    this.ch = const MethodChannel('a');
+    for (var i = 0; i < 2; i++) {
+      ch.invokeMethod('this-write');
+      this.ch = const MethodChannel('b');
+    }
+  }
+}
+''');
+      expect(invokes(result), ['from-init@init']);
+      expect(result.limitations, unresolved(4));
+    });
+  });
+
+  group('a mutable field across a call', () {
+    const body = '''
+class Holder {
+  TYPE ch = MAKE('init');
+
+  void update() {
+    ch = MAKE('b');
+  }
+
+  void use() {
+    ch = MAKE('a');
+    update();
+    USE;
+  }
+
+  Future<void> useAfterAwait(Future<void> pending) async {
+    ch = MAKE('a');
+    await pending;
+    USE;
+  }
+
+  void useDirectly() {
+    ch = MAKE('direct');
+    USE;
+  }
+}
+
+TYPE top = MAKE('init');
+
+void updateTop() {
+  top = MAKE('b');
+}
+
+void useTop() {
+  top = MAKE('a');
+  updateTop();
+  TOPUSE;
+}
+
+class Stable {
+  late final TYPE ch;
+
+  void init(void Function() other) {
+    ch = MAKE('stable');
+    other();
+    USE;
+  }
+}
+
+void local(void Function() other) {
+  var ch = MAKE('local');
+  other();
+  USE;
+}
+''';
+
+    String source(String type, String make, String use) => body
+        .replaceAll('TOPUSE', use.replaceFirst('ch.', 'top.'))
+        .replaceAll('TYPE', type)
+        .replaceAll('MAKE', make)
+        .replaceAll('USE', use);
+
+    test('MethodChannel', () async {
+      final result = await scan(
+        source('MethodChannel', 'MethodChannel', "ch.invokeMethod('m')"),
+      );
+      // 호출·await 사이가 없는 쓰기, 단일 쓰기 필드, 지역 변수는 그대로다.
+      expect(invokes(result), ['m@direct', 'm@stable', 'm@local']);
+      expect(result.limitations, unresolved(3));
+    });
+
+    test('EventChannel', () async {
+      final result = await scan(
+        source('EventChannel', 'EventChannel', 'ch.receiveBroadcastStream()'),
+        events: true,
+      );
+      expect(auxChannels(result), ['direct', 'local']);
+      expect(
+        result.limitations,
+        contains(startsWith('unresolved-stream-listens: 4 ')),
+      );
+    });
+
+    test('BasicMessageChannel', () async {
+      final result = await scan(
+        source(
+          'BasicMessageChannel<Object?>',
+          'BasicMessageChannel<Object?>',
+          'ch.send(null)',
+        ),
+        messages: true,
+      );
+      expect(auxChannels(result), ['direct', 'local']);
+      expect(
+        result.limitations,
+        contains(startsWith('unresolved-basic-message-sends: 4 ')),
+      );
+    });
   });
 }
