@@ -1016,17 +1016,16 @@ Future<_UnitFacts?> _resolveUnitFacts({
   final roots = <String, RetentionReason>{};
   final mainEntrySources = <String>{};
   final complexity = <String, int>{};
-  resolved.unit.accept(
-    _DeclarationCollector(
-      nodes,
-      root,
-      roots,
-      entryPoints,
-      mainEntrySources,
-      complexity,
-      memberRelPaths,
-    ),
+  final declared = _DeclarationCollector(
+    nodes,
+    root,
+    roots,
+    entryPoints,
+    mainEntrySources,
+    complexity,
+    memberRelPaths,
   );
+  resolved.unit.accept(declared);
   final edges = <GraphEdge>[];
   final inheritedRoots = <String>{};
   resolved.unit.accept(
@@ -1045,6 +1044,7 @@ Future<_UnitFacts?> _resolveUnitFacts({
     edges: edges,
     roots: roots,
     inheritedRoots: inheritedRoots.toList()..sort(),
+    classes: declared.classes.toList()..sort(),
     mainEntry: mainEntrySources.isNotEmpty,
     hasErrors: resolved.diagnostics.any(
       (error) => error.diagnosticCode.severity.name == 'ERROR',
@@ -1106,6 +1106,7 @@ Future<_UnitFacts?> _resolveUnitFacts({
   // barrel을 거쳐 쓰는 유닛도 다시 해석된다.
   final visited = <LibraryElement>{library};
   final pending = <LibraryElement>[];
+  final buildOutput = BuildOutputPaths(root);
   void addFile(String fullName, {required bool fileScheme}) {
     final path = _relativeSourcePath(fullName, root);
     if (path == null) {
@@ -1115,7 +1116,7 @@ Future<_UnitFacts?> _resolveUnitFacts({
       return;
     }
     dependencies.add(path);
-    if (_outsideKeyEnumeration(path, fileScheme: fileScheme)) {
+    if (_outsideKeyEnumeration(path, buildOutput, fileScheme: fileScheme)) {
       uncachedInputs.add(_inputIdentity(fullName));
     }
   }
@@ -1125,7 +1126,17 @@ Future<_UnitFacts?> _resolveUnitFacts({
     final fullName = target.firstFragment.source.fullName;
     final fileScheme = target.uri.scheme == 'file';
     addFile(fullName, fileScheme: fileScheme);
-    if (_relativeSourcePath(fullName, root) == null) return;
+    if (_relativeSourcePath(fullName, root) == null) {
+      // 루트 밖 라이브러리(로컬 의존의 배럴 등)는 다시 루트 밖 `file:` 파일을
+      // import·export·part할 수 있다. 키는 의존 패키지의 라이브러리 디렉터리만
+      // 덮으므로, 그 너머의 파일을 읽은 유닛도 키 밖 입력을 읽은 것이다.
+      if (!visited.add(target)) return;
+      final reach = _externalReach(target, root);
+      uncachedInputs.addAll(reach.uncachedInputs);
+      // 루트 밖 라이브러리가 되돌아와 읽는 루트 안 라이브러리도 이 유닛의 의존이다.
+      reach.rootLibraries.forEach(addLibrary);
+      return;
+    }
     if (unitPaths.contains(p.normalize(fullName))) return;
     if (visited.add(target)) pending.add(target);
   }
@@ -1175,6 +1186,78 @@ Future<_UnitFacts?> _resolveUnitFacts({
   return (dependencies: dependencies, uncachedInputs: uncachedInputs);
 }
 
+/// 루트 밖 라이브러리 하나에서 전이적으로 닿는 키 밖 입력과 루트 안 라이브러리다.
+typedef _ExternalReach = ({
+  Set<String> uncachedInputs,
+  Set<LibraryElement> rootLibraries,
+});
+
+/// 루트 밖 라이브러리의 [_ExternalReach]다(라이브러리 element마다 한 번 계산).
+final _externalReaches = Expando<_ExternalReach>('externalReach');
+
+/// 키 밖 입력에도 루트 안 라이브러리에도 닿지 않는 루트 밖 라이브러리다.
+///
+/// 어떤 라이브러리의 전이 폐쇄가 비었으면 그 폐쇄에 든 라이브러리의 폐쇄도 모두
+/// 비었다. 이렇게 표시해 두면 프레임워크 같은 큰 의존 그래프를 진입 라이브러리마다
+/// 다시 걷지 않는다 — 보통의 프로젝트에서 전체 비용이 라이브러리 수에 비례한다.
+final _externalClean = Expando<bool>('externalClean');
+
+const _ExternalReach _noExternalReach = (
+  uncachedInputs: <String>{},
+  rootLibraries: <LibraryElement>{},
+);
+
+/// [root] 밖 라이브러리 [entry]에서 루트 밖 라이브러리의 import·export·part를
+/// 따라 닿는 입력이다.
+///
+/// 캐시 키는 package config가 가리키는 의존 패키지의 라이브러리 디렉터리를 덮는다
+/// (`package:` URI의 파일). 그 밖의 파일 — 의존 패키지가 상대 경로로 읽는 `file:`
+/// 라이브러리와 part(`export '../../shared/base.dart'`) — 은 키에 없다. `dart:`
+/// 라이브러리는 SDK 신원이 덮는다. 루트 안 라이브러리는 걷지 않고 돌려준다
+/// (호출자의 의존 수집이 맡는다).
+_ExternalReach _externalReach(LibraryElement entry, String root) {
+  if (_externalClean[entry] ?? false) return _noExternalReach;
+  final known = _externalReaches[entry];
+  if (known != null) return known;
+  final uncachedInputs = <String>{};
+  final rootLibraries = <LibraryElement>{};
+  final visited = <LibraryElement>{entry};
+  final pending = <LibraryElement>[entry];
+  while (pending.isNotEmpty) {
+    final current = pending.removeLast();
+    for (final fragment in current.fragments) {
+      final source = fragment.source;
+      if (source.uri.scheme == 'file' &&
+          _relativeSourcePath(source.fullName, root) == null) {
+        uncachedInputs.add(_inputIdentity(source.fullName));
+      }
+      for (final target in [
+        for (final import in fragment.libraryImports) import.importedLibrary,
+        for (final export in fragment.libraryExports) export.exportedLibrary,
+      ]) {
+        if (target == null || target.uri.scheme == 'dart') continue;
+        if (_externalClean[target] ?? false) continue;
+        final fullName = target.firstFragment.source.fullName;
+        if (_relativeSourcePath(fullName, root) != null) {
+          rootLibraries.add(target);
+        } else if (visited.add(target)) {
+          pending.add(target);
+        }
+      }
+    }
+  }
+  if (uncachedInputs.isEmpty && rootLibraries.isEmpty) {
+    for (final library in visited) {
+      _externalClean[library] = true;
+    }
+    return _noExternalReach;
+  }
+  return _externalReaches[entry] = (
+    uncachedInputs: uncachedInputs,
+    rootLibraries: rootLibraries,
+  );
+}
+
 /// 캐시 키가 열거하지 않는 입력의 신원이다(경로의 해시).
 ///
 /// 사실 파일과 출력에 사용자 경로를 남기지 않으면서 유닛 사이에서 같은 파일을
@@ -1189,8 +1272,14 @@ String _inputIdentity(String path) =>
 /// [fileScheme]이 아닌(`package:`) 라이브러리는 package config가 가리키는 패키지의
 /// 파일이라 최상위 숨김 디렉터리(`.dart_tool/flutter_gen`) 아래여도 키의 의존
 /// 열거가 덮는다. 소스 디렉터리 안 숨김 디렉터리의 생성 파일은 키가 따로 더한다
-/// ([_addHiddenSourceFiles]).
-bool _outsideKeyEnumeration(String relative, {required bool fileScheme}) {
+/// ([_addHiddenSourceFiles]). `build`가 산출물 자리인지는 순회와 같은 규칙
+/// ([buildOutput])으로 본다 — 소스 디렉터리 안 패키지 루트의 `build/`도 산출물이다.
+bool _outsideKeyEnumeration(
+  String relative,
+  BuildOutputPaths buildOutput, {
+  required bool fileScheme,
+}) {
+  if (buildOutput.contains(relative)) return fileScheme;
   final segments = p.posix.split(relative);
   var inSource = false;
   for (final segment in segments.take(segments.length - 1)) {
@@ -1198,7 +1287,6 @@ bool _outsideKeyEnumeration(String relative, {required bool fileScheme}) {
       if (inSource) return !_isGenerated(relative);
       return fileScheme;
     }
-    if (segment == buildOutputDirectoryName && !inSource) return fileScheme;
     if (_sourceDirectories.contains(segment)) inSource = true;
   }
   return false;
@@ -1440,10 +1528,11 @@ List<String> _publicApiClosure(
   final ids = <String>[];
   final visited = <Element>{};
   final pending = <Element>[];
+  final bounded = <TypeParameterElement>{};
   void reachType(DartType? type) {
     if (type == null) return;
     final targets = <Element>{};
-    _collectTypeElements(type, targets);
+    _collectSurfaceTypeElements(type, targets, bounded);
     for (final target in targets) {
       final declaration = target.baseElement;
       if (!samePackage(declaration) || !visited.add(declaration)) continue;
@@ -1474,6 +1563,11 @@ List<String> _publicApiClosure(
     switch (element) {
       case TypeAliasElement():
         reachType(element.aliasedType);
+        // `typedef Factory<T extends Model> = T Function();`의 소비자는 `Model`을
+        // import하지 않고도 `f().run()`을 부른다.
+        for (final parameter in element.typeParameters) {
+          reachType(parameter.bound);
+        }
       case InstanceElement():
         if (element is InterfaceElement) {
           for (final supertype in element.allSupertypes) {
@@ -1520,6 +1614,7 @@ final class _UnitFacts {
     required this.edges,
     required this.roots,
     required this.inheritedRoots,
+    required this.classes,
     required this.mainEntry,
     required this.hasErrors,
     required this.hasUnresolvedInvocations,
@@ -1559,6 +1654,10 @@ final class _UnitFacts {
   /// (정렬). 멤버를 선언한 유닛이 아닐 수 있어 [roots]와 따로 두고, 조립은
   /// 선언 유닛이 정한 사유를 덮지 않게 `putIfAbsent`로 채운다.
   final List<String> inheritedRoots;
+
+  /// 이 유닛이 선언한 클래스의 ID다(정렬). 플러그인 진입점은 클래스만 될 수
+  /// 있고, 정점의 `isTypeDeclaration`은 enum·mixin도 참이라 따로 둔다.
+  final List<String> classes;
 
   /// 표준 디렉터리의 `main` 진입점을 이 유닛에서 관측했는지.
   final bool mainEntry;
@@ -1619,6 +1718,7 @@ final class _UnitFacts {
     'dependencies': dependencies,
     'edges': [for (final edge in edges) _edgeJson(edge)],
     'errors': hasErrors,
+    'classes': classes,
     'inheritedRoots': inheritedRoots,
     'library': libraryId,
     'libraryFacts': libraryFacts.toJson(),
@@ -1676,6 +1776,9 @@ final class _UnitFacts {
         inheritedRoots: [
           for (final id in value['inheritedRoots'] as List? ?? const [])
             id as String,
+        ],
+        classes: [
+          for (final id in value['classes'] as List? ?? const []) id as String,
         ],
         mainEntry: value['mainEntry'] == true,
         hasErrors: value['errors'] == true,
@@ -1901,6 +2004,7 @@ AnalyzerGraphResult _assembleResult({
     for (final member in workspace?.members ?? const <_WorkspaceMember>[])
       'project:${member.relPath}/',
   ];
+  final classIds = {for (final source in sources) ...facts[source]!.classes};
   for (final (content, ownerPrefix) in [
     (pubspecContent, null),
     for (final member in workspace?.members ?? const <_WorkspaceMember>[])
@@ -1911,6 +2015,7 @@ AnalyzerGraphResult _assembleResult({
         graph,
         retentionRoots,
         content,
+        classIds: classIds,
         ownerPrefix: ownerPrefix,
         memberPrefixes: memberPrefixes,
       ),
@@ -3326,8 +3431,15 @@ const _cacheSchemaVersion = 9;
 // 워크스페이스 멤버의 낡은 생성 파일 수로 같은 입력의 결과가 바뀐다(v43).
 // 유닛 사실은 분석 단위가 아닌 라이브러리를 거친 의존을 펼쳐 담는다 — v42 사실은
 // 그 의존이 없어 barrel을 거친 변경을 놓친다.
+// 루트 밖 라이브러리를 거쳐 닿는 키 밖 `file:` 입력(로컬 의존의 배럴이 재수출하는
+// 공유 파일)도 유닛의 키 밖 입력으로 센다. 소스 `build/` 안 숨김 디렉터리의 생성
+// 파일이 키에 들고, 소스 디렉터리 안 패키지 루트의 `build/`는 키와 유닛에서 빠진다.
+// SDK·다른 패키지의 인터페이스를 물려받은 구현으로 만족하는 멤버의 보존, typedef·
+// 제네릭 함수 타입의 타입 매개변수 상한을 따르는 공개 API 폐쇄, 클래스만 고르는
+// 플러그인 진입점(유닛 사실의 `classes`), dynamic 복합 대입 한계가 더해진다(v44).
+// v43 캐시는 이 입력과 근거 없이 만든 결과다.
 const _cacheIdentity =
-    'dartograph-analysis-$toolVersion-cache-v43-key-coverage-graph-soundness';
+    'dartograph-analysis-$toolVersion-cache-v44-external-reach-plugin-classes';
 
 /// 캐시 키를 계산하지 않는 경로에서 analyzer보다 먼저 분석 입력을 열거한다.
 ///
@@ -3667,6 +3779,7 @@ void _addHiddenSourceFiles(
     _addHiddenGeneratedFiles(
       Directory(p.join(root, name)),
       underHidden: false,
+      inSource: true,
       visits: linkedDirectories,
       addFile: addFile,
     );
@@ -3674,9 +3787,15 @@ void _addHiddenSourceFiles(
 }
 
 /// [directory] 아래, 숨김 디렉터리 안에 든 생성 파일을 링크를 따라가지 않고 더한다.
+///
+/// `build`는 루트 순회([indexProjectFiles])와 같은 규칙으로 연다: 소스 디렉터리
+/// 안([inSource])이면 소스라 내려가고(`lib/build/.generated/m.g.dart`), 소스
+/// 디렉터리 안의 패키지 루트(`example/pubspec.yaml`) 바로 아래처럼 산출물 자리면
+/// 건너뛴다.
 void _addHiddenGeneratedFiles(
   Directory directory, {
   required bool underHidden,
+  required bool inSource,
   required LinkedDirectoryVisits? visits,
   required void Function(File file) addFile,
 }) {
@@ -3688,12 +3807,22 @@ void _addHiddenGeneratedFiles(
     if (directory.existsSync()) visits?.recordUnreadable(directory.path);
     return;
   }
+  final packageRoot = entities.any(
+    (entity) =>
+        entity is! Directory && p.basename(entity.path) == 'pubspec.yaml',
+  );
+  final sourceHere = inSource && !packageRoot;
   for (final entity in entities) {
     final name = p.basename(entity.path);
-    if (entity is Directory && !indexExcludedDirectories.contains(name)) {
+    if (entity is Directory) {
+      final skipped = name == buildOutputDirectoryName
+          ? !sourceHere
+          : indexExcludedDirectories.contains(name);
+      if (skipped) continue;
       _addHiddenGeneratedFiles(
         entity,
         underHidden: underHidden || name.startsWith('.'),
+        inSource: sourceHere || _sourceDirectories.contains(name),
         visits: visits,
         addFile: addFile,
       );
@@ -4675,6 +4804,21 @@ final class _UnresolvedInvocationVisitor extends RecursiveAstVisitor<void> {
     if (node.element == null && _isDynamic(node.function)) found = true;
     super.visitFunctionExpressionInvocation(node);
   }
+
+  /// `d += 1`·`d -= 1`은 읽은 값의 연산자(`+`·`-`)를 부른다. `=`는 연산자가
+  /// 없고 `??=`는 null 검사다.
+  @override
+  void visitAssignmentExpression(AssignmentExpression node) {
+    final operator = node.operator.type;
+    final readType = node.readType;
+    if (operator != TokenType.EQ &&
+        operator != TokenType.QUESTION_QUESTION_EQ &&
+        node.element == null &&
+        (readType is DynamicType || readType is InvalidType)) {
+      found = true;
+    }
+    super.visitAssignmentExpression(node);
+  }
 }
 
 final class _RouteCollector extends RecursiveAstVisitor<void> {
@@ -4831,6 +4975,9 @@ final class _DeclarationCollector extends GeneralizingAstVisitor<void> {
   final String root;
   final Map<String, RetentionReason> retentionRoots;
 
+  /// 이 유닛이 선언한 클래스의 ID다(enum·mixin·extension type은 아니다).
+  final classes = <String>{};
+
   /// 본문이 있는 실행 선언의 순환 복잡도다(선언 ID → 점수).
   final Map<String, int> complexity;
 
@@ -4859,6 +5006,7 @@ final class _DeclarationCollector extends GeneralizingAstVisitor<void> {
       // 같은 fullName·source 계산을 선언마다 두 번 하지 않는다(감사 P10).
       final fullName = element.firstFragment.libraryFragment!.source.fullName;
       final source = _sourcePathId(fullName, root);
+      if (element is ClassElement) classes.add(id);
       if (!graph.containsNode(id)) {
         graph.addNode(
           GraphNode(
@@ -5756,15 +5904,18 @@ bool _canOverride(Element element) =>
 
 /// pubspec이 선언한 플러그인 진입점 클래스를 보존한다.
 ///
-/// 후보는 그 pubspec의 패키지가 소유한 **타입 선언**뿐이다. 이름만 맞추면 같은
-/// 이름의 함수나 다른 워크스페이스 멤버의 클래스가 진입점으로 보존되고, 정작
-/// 없는 Dart 클래스의 미해석 한계가 사라진다. [ownerPrefix]는 멤버 패키지의 소스
-/// 접두어(`project:pkgs/a/`)이고 null이면 스캔 루트 패키지다 — 루트는
-/// [memberPrefixes] 아래가 아닌 소스를 소유한다.
+/// 후보는 그 pubspec의 패키지가 소유한 **클래스**([classIds])뿐이다. 이름만
+/// 맞추면 같은 이름의 함수·enum이나 다른 워크스페이스 멤버의 클래스가 진입점으로
+/// 보존되고, 정작 없는 Dart 클래스의 미해석 한계가 사라진다. [ownerPrefix]는 멤버
+/// 패키지의 소스 접두어(`project:pkgs/a/`)이고 null이면 스캔 루트 패키지다.
+/// 소스는 그 경로를 품는 [memberPrefixes] 가운데 가장 긴 접두어의 패키지가
+/// 소유한다 — `pkgs/a/sub/`가 멤버면 그 아래 클래스는 `pkgs/a/`의 것이 아니다.
+/// 어느 접두어에도 들지 않는 소스는 루트의 것이다.
 Set<AnalyzerLimitation> _addPluginRoots(
   CodeGraph graph,
   Map<String, RetentionReason> roots,
   String? pubspecContent, {
+  required Set<String> classIds,
   String? ownerPrefix,
   List<String> memberPrefixes = const [],
 }) {
@@ -5774,16 +5925,21 @@ Set<AnalyzerLimitation> _addPluginRoots(
   bool owned(GraphNode node) {
     final source = node.sourceUri;
     if (source == null) return false;
-    return ownerPrefix != null
-        ? source.startsWith(ownerPrefix)
-        : !memberPrefixes.any(source.startsWith);
+    String? owner;
+    for (final prefix in memberPrefixes) {
+      if (source.startsWith(prefix) &&
+          (owner == null || prefix.length > owner.length)) {
+        owner = prefix;
+      }
+    }
+    return owner == ownerPrefix;
   }
 
   final limitations = <AnalyzerLimitation>{};
   for (final MapEntry(key: className, value: dartSide) in entries.entries) {
     final candidates = [
       for (final node in graph.nodes.values)
-        if (node.isTypeDeclaration &&
+        if (classIds.contains(node.id) &&
             node.id.endsWith('::$className') &&
             owned(node))
           node.id,
@@ -5942,8 +6098,7 @@ final class _RelationshipCollector extends GeneralizingAstVisitor<void> {
       for (final contract in overridden) {
         final contractOwner = contract.baseElement.enclosingElement;
         if (contractOwner is! InterfaceElement ||
-            identical(contractOwner, implementer) ||
-            contractOwner.library.uri.scheme == 'dart') {
+            identical(contractOwner, implementer)) {
           continue;
         }
         // 구현을 선언한 타입이 이미 그 계약 타입의 하위면 선언 쪽이 이었다.
@@ -5952,8 +6107,14 @@ final class _RelationshipCollector extends GeneralizingAstVisitor<void> {
         )) {
           continue;
         }
+        // 계약이 SDK·다른 패키지의 타입이면(`implements Comparable<Object>`)
+        // 간선을 이을 정점은 없지만, 그 타입을 거친 호출은 그래프 밖에서도 이
+        // 구현에 들어온다. 간선 대상이 없다는 것과 구현을 보존하는 것은 별개다.
         final target = _memberNodeElement(contract);
-        if (!_isGraphElement(target)) continue;
+        if (!_isGraphElement(target)) {
+          inheritedRoots.add(implementationId);
+          continue;
+        }
         final targetId = _idOf(target);
         if (targetId == implementationId) continue;
         _add(implementationId, targetId, EdgeKind.override);
@@ -6306,6 +6467,51 @@ void _collectTypeElements(DartType type, Set<Element> into) {
   }
 }
 
+/// 공개 표면의 [type]에서 소비자가 닿는 선언 element를 [into]에 모은다.
+///
+/// [_collectTypeElements]가 따라가는 구조에 더해 타입 매개변수의 상한을 따라간다:
+/// 타입 매개변수 타입(`T`)의 값은 상한의 멤버로 쓸 수 있고, 제네릭 함수 타입
+/// (`R Function<R extends Model>()`)의 타입 매개변수도 같다. 상한은 자기 자신을
+/// 가리킬 수 있어(`T extends Comparable<T>`) 이미 본 타입 매개변수는 [seen]으로
+/// 건너뛴다.
+void _collectSurfaceTypeElements(
+  DartType type,
+  Set<Element> into,
+  Set<TypeParameterElement> seen,
+) {
+  switch (type) {
+    case InterfaceType():
+      into.add(type.element);
+      for (final argument in type.typeArguments) {
+        _collectSurfaceTypeElements(argument, into, seen);
+      }
+    case FunctionType():
+      for (final parameter in type.typeParameters) {
+        final bound = parameter.bound;
+        if (bound != null && seen.add(parameter)) {
+          _collectSurfaceTypeElements(bound, into, seen);
+        }
+      }
+      _collectSurfaceTypeElements(type.returnType, into, seen);
+      for (final parameter in type.formalParameters) {
+        _collectSurfaceTypeElements(parameter.type, into, seen);
+      }
+    case RecordType():
+      for (final field in type.positionalFields) {
+        _collectSurfaceTypeElements(field.type, into, seen);
+      }
+      for (final field in type.namedFields) {
+        _collectSurfaceTypeElements(field.type, into, seen);
+      }
+    case TypeParameterType():
+      final bound = type.element.bound;
+      if (bound != null && seen.add(type.element)) {
+        _collectSurfaceTypeElements(bound, into, seen);
+      }
+    default:
+  }
+}
+
 Element? _graphTarget(Element? element) {
   final base = element?.baseElement;
   return switch (base) {
@@ -6423,6 +6629,7 @@ List<String> _dartFilesUnder(
   Set<String>? optionsExcluded,
 }) {
   final paths = <String>{};
+  final buildOutput = BuildOutputPaths(root);
   bool inAnalysisScope(String path) {
     for (final member in memberAbsPaths) {
       if (!isPathWithinRoot(path, member)) continue;
@@ -6432,6 +6639,14 @@ List<String> _dartFilesUnder(
       }
     }
     if (_isStandardSourcePath(path, root)) {
+      // 표준 디렉터리 안 패키지 루트의 `build/`(예: `example/build/`)는 그
+      // 패키지의 산출물이다. 키 열거가 건너뛰는 파일을 유닛으로 삼으면 고쳐도
+      // 낡은 결과가 재사용된다.
+      if (buildOutput.contains(
+        p.posix.joinAll(p.split(p.relative(path, from: root))),
+      )) {
+        return false;
+      }
       // 표준 디렉터리 안에 든 skip 멤버(예: example/nope)는 선언된 패키지인데
       // 루트 소스로 색인되면 소유가 뒤바뀐다 — skipped 보고가 참이 되도록
       // 루트 스코프에서 제외한다. skip 안쪽의 색인 멤버는 위 멤버 검사가

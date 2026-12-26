@@ -37,6 +37,70 @@ void main() {
     },
   );
 
+  test('a plugin class belongs to the innermost workspace member', () async {
+    final workspace = await _makeWorkspace();
+    addTearDown(() => workspace.delete(recursive: true));
+    await File('${workspace.path}/pubspec.yaml').writeAsString('''
+name: ws_root
+environment:
+  sdk: ^3.8.0
+workspace:
+  - pkgs/pkg_a
+  - pkgs/pkg_a/sub
+  - pkgs/pkg_b
+''');
+    // pkg_a가 선언한 진입점 클래스는 pkg_a 안에 없고, 그 아래 다른 멤버에만 있다.
+    await File('${workspace.path}/pkgs/pkg_a/pubspec.yaml').writeAsString('''
+name: pkg_a
+environment:
+  sdk: ^3.8.0
+resolution: workspace
+flutter:
+  plugin:
+    platforms:
+      linux:
+        dartPluginClass: Plug
+''');
+    await Directory(
+      '${workspace.path}/pkgs/pkg_a/sub/lib',
+    ).create(recursive: true);
+    await File('${workspace.path}/pkgs/pkg_a/sub/pubspec.yaml').writeAsString(
+      '''
+name: pkg_sub
+environment:
+  sdk: ^3.8.0
+resolution: workspace
+''',
+    );
+    await File(
+      '${workspace.path}/pkgs/pkg_a/sub/lib/plug.dart',
+    ).writeAsString('class Plug {\n  static void registerWith() {}\n}\n');
+    final pub = await Process.run(Platform.resolvedExecutable, const [
+      'pub',
+      'get',
+      '--offline',
+    ], workingDirectory: workspace.path);
+    expect(pub.exitCode, 0, reason: pub.stderr as String);
+
+    final result = await AnalyzerGraphIndex(
+      aggregateWorkspace: true,
+      userCacheEnvironment: const {},
+    ).index(workspace.path);
+
+    final plug = result.graph.nodes.keys.singleWhere(
+      (id) => id.endsWith('::Plug'),
+    );
+    expect(
+      result.graph.nodes[plug]!.sourceUri,
+      'project:pkgs/pkg_a/sub/lib/plug.dart',
+    );
+    expect(result.retentionRoots[plug], isNull);
+    expect(
+      result.limitations,
+      contains(AnalyzerLimitation.unresolvedPluginEntryPoint),
+    );
+  });
+
   test(
     'workspace root scan reports unindexed member packages as a limitation',
     () async {

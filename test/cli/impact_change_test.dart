@@ -82,6 +82,56 @@ void main() {
   );
 
   test(
+    'a generated file in a hidden directory under lib/build is compared',
+    () async {
+      write(current, 'lib/api.dart', 'int api() => 1;\n');
+      const generated = 'lib/build/.generated/m.g.dart';
+      write(before, generated, 'class Base {}\n');
+      write(current, generated, 'class Base {\n  void ping() {}\n}\n');
+      final result = await impact();
+      expect(
+        (result['changes'] as List).map(
+          (entry) => '${entry['kind']}:${entry['path']}',
+        ),
+        ['modified:$generated'],
+      );
+      expect(
+        (result['limitations'] as List).where(
+          (line) =>
+              (line as String).startsWith('external-inputs-not-compared:'),
+        ),
+        isEmpty,
+      );
+    },
+  );
+
+  test('a snapshot reading a file outside the compared set says so', () async {
+    write(current, 'lib/api.dart', 'int api() => 1;\n');
+    File(
+      p.join(workspace.path, 'shared.dart'),
+    ).writeAsStringSync('int shared() => 1;\n');
+    write(
+      current,
+      'lib/outside.dart',
+      "import '../../shared.dart';\nint outside() => shared();\n",
+    );
+    final result = await impact();
+    expect(
+      (result['limitations'] as List).where(
+        (line) => (line as String).startsWith('external-inputs-not-compared:'),
+      ),
+      hasLength(1),
+    );
+    final currentLimits = (result['current'] as Map)['limitations'] as List;
+    expect(
+      currentLimits.where(
+        (line) => (line as String).startsWith('cache-external-imports:'),
+      ),
+      hasLength(1),
+    );
+  });
+
+  test(
     'rename keeps old and new file identities; body-only edits change content identity',
     () async {
       write(current, 'lib/renamed.dart', 'int api() => 2;\n');

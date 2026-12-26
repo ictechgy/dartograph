@@ -17,7 +17,45 @@ const indexExcludedDirectories = {'.dart_tool', '.git', 'build'};
 /// 산출물이지만 `lib/build/`·`lib/src/build/`는 analyzer가 분석하는 소스다. 깊이와
 /// 무관하게 건너뛰면 그 파일이 그래프에는 있고 캐시 키·두 시점 비교·`bridges`
 /// 열거에는 없어, 고쳐도 낡은 결과가 한계 없이 재사용된다.
+///
+/// 소스 디렉터리 안이라도 `pubspec.yaml`이 있는 디렉터리는 새 패키지 루트다 —
+/// `example/pubspec.yaml`이 있으면 `example/build/`는 그 패키지의 산출물이고
+/// `example/lib/build/`는 소스다([BuildOutputPaths]).
 const buildOutputDirectoryName = 'build';
+
+/// 루트 기준 경로가 빌드 산출물 디렉터리 아래인지를 순회 없이 판정한다.
+///
+/// [indexProjectFiles]의 순회 규칙과 같다: `build`는 가장 가까운 패키지 루트와의
+/// 사이에 표준 소스 디렉터리가 없을 때 산출물 자리다. 키 열거·분석 단위 선택·
+/// 키 밖 입력 판정이 같은 답을 내야 한쪽에만 있는 파일이 생기지 않는다.
+final class BuildOutputPaths {
+  /// 스캔 루트 [root]의 판정기를 만든다.
+  BuildOutputPaths(this.root);
+
+  /// 스캔 루트의 절대 경로다.
+  final String root;
+
+  final _packageRoots = <String, bool>{};
+
+  /// [directory]가 `pubspec.yaml`을 가진 패키지 루트인지다.
+  bool _isPackageRoot(String directory) => _packageRoots[directory] ??=
+      FileSystemEntity.isFileSync(p.join(directory, 'pubspec.yaml'));
+
+  /// 루트 기준 posix 상대 경로 [relative]의 파일이 빌드 산출물 아래인지다.
+  bool contains(String relative) {
+    final segments = p.posix.split(relative);
+    if (!segments.contains(buildOutputDirectoryName)) return false;
+    var inSource = false;
+    var directory = root;
+    for (final segment in segments.take(segments.length - 1)) {
+      if (segment == buildOutputDirectoryName && !inSource) return true;
+      directory = p.join(directory, segment);
+      if (standardSourceDirectories.contains(segment)) inSource = true;
+      if (inSource && _isPackageRoot(directory)) inSource = false;
+    }
+    return false;
+  }
+}
 
 /// 그래프가 분석 단위를 고르는 패키지 표준 소스 디렉터리다.
 const standardSourceDirectories = {
@@ -272,6 +310,30 @@ final class _ProjectFileWalk {
       _visits.recordUnreadable(directory);
       return;
     }
+    // 소스 디렉터리 안의 패키지 루트(`example/pubspec.yaml`)에서는 깊이를 다시
+    // 센다 — 그 패키지의 `build/`는 산출물이다. 순회를 시작한 디렉터리는 호출자가
+    // 정한 대로 둔다(의존 패키지의 라이브러리 디렉터리가 패키지 루트일 수 있다).
+    final outerDepth = _sourceDepth;
+    if (!start &&
+        outerDepth > 0 &&
+        entities.any(
+          (entity) =>
+              entity is! Directory && p.basename(entity.path) == 'pubspec.yaml',
+        )) {
+      _sourceDepth = 0;
+    }
+    try {
+      yield* _entries(entities, canonical, throughLink: throughLink);
+    } finally {
+      _sourceDepth = outerDepth;
+    }
+  }
+
+  Iterable<File> _entries(
+    List<FileSystemEntity> entities,
+    String canonical, {
+    required bool throughLink,
+  }) sync* {
     for (final entity in entities) {
       if (entity is Directory) {
         if (_skips(entity.path)) continue;

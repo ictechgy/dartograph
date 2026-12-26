@@ -13,7 +13,8 @@ const _files = {
   'dartograph.yaml': 'retained_names:\n  - keep\n',
   // 대표 라이브러리: export와 명시적 최상위 setter.
   'lib/demo.dart': '''
-export 'src/pub.dart' show Public, make, Handler, PublicModel;
+export 'src/pub.dart'
+    show Public, make, Handler, PublicModel, Factory, Maker, SelfFactory;
 
 set value(int n) {
   _notify();
@@ -53,6 +54,26 @@ typedef PublicModel = List<Model>;
 class NotExported {
   void never() {}
 }
+
+// 소비자는 상한 타입을 import하지 않고도 `f().run()`을 부른다.
+class BoundModel {
+  void run() {}
+}
+
+typedef Factory<T extends BoundModel> = T Function();
+
+class GenericBound {
+  void go() {}
+}
+
+typedef Maker = R Function<R extends GenericBound>();
+
+// 자기 자신을 가리키는 상한에서도 폐쇄가 끝난다.
+class Self<T extends Self<T>> {
+  void same() {}
+}
+
+typedef SelfFactory<T extends Self<T>> = T Function();
 ''',
   'lib/src/contracts.dart': '''
 abstract class Contract {
@@ -101,6 +122,14 @@ class TagBase {
 }
 
 class TagBoth extends TagBase implements Tagged {}
+
+// SDK 인터페이스의 계약을 상위 클래스의 구현으로 만족한다.
+class CompareBase {
+  int compareTo(Object other) => 0;
+  void idle() {}
+}
+
+class CompareChild extends CompareBase implements Comparable<Object> {}
 
 // 대조군: 계약과 묶이지 않은 동명 메서드는 계속 미도달이다.
 class Loose {
@@ -176,6 +205,11 @@ void invoke(dynamic f) {
   f();
 }
 ''',
+  'lib/src/dyn_compound.dart': '''
+void bump(dynamic d) {
+  d += 1;
+}
+''',
   'lib/src/dyn_chain.dart':
       'void chain(List<dynamic> l) => print(l.first.weight);\n',
   // 대조군: dynamic이어도 Object 멤버와 정적으로 해석되는 접근은 세지 않는다.
@@ -185,6 +219,10 @@ void plain(dynamic d, List<int> l) {
   print(d == 1);
   print(l[0] + l.length);
   print(d.toString());
+  var count = 0;
+  count += l.length;
+  d ??= count;
+  d = 2;
 }
 ''',
   'bin/main.dart': '''
@@ -202,6 +240,8 @@ void main() {
   final Tagged t = TagBoth();
   t.tag = 'x';
   print(Loose());
+  final Comparable<Object> ordered = CompareChild();
+  print(ordered.compareTo(1));
   print(b);
   print(Models());
   final got = consumeModel(.fromCode(41));
@@ -336,6 +376,17 @@ void main() {
       );
     });
 
+    test('an SDK interface satisfied by a base class member is retained', () {
+      expect(
+        result.retentionRoots[id(contracts, 'CompareBase.compareTo')],
+        RetentionReason.overrideContract,
+      );
+      expect(result.retentionRoots[id(contracts, 'CompareBase.idle')], isNull);
+      final findings = dead(closedApp: true);
+      expect(findings, isNot(contains(id(contracts, 'CompareBase.compareTo'))));
+      expect(findings, contains(id(contracts, 'CompareBase.idle')));
+    });
+
     test('the implementations and what they call are reachable', () {
       final findings = dead(closedApp: true);
       for (final name in [
@@ -453,6 +504,29 @@ void main() {
       expect(findings, contains(id(pub, 'NotExported.never')));
     });
 
+    test('the bound of an exported typedef type parameter is public API', () {
+      for (final name in [
+        'BoundModel',
+        'BoundModel.run',
+        'GenericBound',
+        'GenericBound.go',
+        'Self',
+        'Self.same',
+      ]) {
+        expect(
+          result.retentionRoots[id(pub, name)],
+          RetentionReason.publicApi,
+          reason: name,
+        );
+      }
+      expect(dead(), isNot(contains(id(pub, 'BoundModel.run'))));
+      // 대조군: closed-app에서는 이 근거도 빠진다.
+      final closed = dead(closedApp: true);
+      expect(closed, contains(id(pub, 'BoundModel')));
+      expect(closed, contains(id(pub, 'BoundModel.run')));
+      expect(closed, contains(id(pub, 'GenericBound.go')));
+    });
+
     test('closed-app strips only the public API reason', () {
       expect(
         result.retentionRoots[id(demo, 'keep')],
@@ -479,6 +553,7 @@ void main() {
       'dyn_index.dart',
       'dyn_operator.dart',
       'dyn_call.dart',
+      'dyn_compound.dart',
       'dyn_chain.dart',
     ]) {
       test(file, () {
@@ -529,6 +604,15 @@ flutter:
         );
       },
     );
+
+    test('an enum named like the plugin class is not an entry point', () async {
+      final indexed = await indexPlugin('enum MissingLinux { v }\n');
+      expect(indexed.retentionRoots[plug], isNull);
+      expect(
+        indexed.limitations,
+        contains(AnalyzerLimitation.unresolvedPluginEntryPoint),
+      );
+    });
 
     test('the class and its registerWith are still retained', () async {
       final indexed = await indexPlugin(

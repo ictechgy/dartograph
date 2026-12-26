@@ -81,6 +81,14 @@ Future<int> _runImpactChange(
     'separate-revisions: historical candidates may no longer exist; paths never combine before and current edges',
     'rename-as-delete-add: old and new file/symbol identities are preserved independently, not inferred as equivalent',
     'input-scope: project Dart/configuration files and cache resolution inputs are content-checked; content-locked dependencies, hidden imports, external/runtime state are not fully verified',
+    // 비교한 파일 집합 밖의 파일을 읽은 스냅샷이 있으면 그 파일의 변화는 위
+    // 변경 목록에 없다(스냅샷별 한계의 `cache-external-imports:`가 수를 싣는다).
+    if ([before, after].any(
+      (indexed) => indexed.limitationDetails.any(
+        (detail) => detail.startsWith(uncachedInputsLimitationPrefix),
+      ),
+    ))
+      'external-inputs-not-compared: a snapshot reads files outside the compared file set (see cache-external-imports); changes to those files are not in the change list',
     if (changed.any((path) => !path.endsWith('.dart')))
       'configuration-change: changed non-Dart inputs are listed but their runtime propagation is not inferred',
     if (stale)

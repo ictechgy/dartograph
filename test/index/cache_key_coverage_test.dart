@@ -146,6 +146,230 @@ class Local extends Base {
     expect(second.retentionRoots, (await fresh(root)).retentionRoots);
   });
 
+  group('a file a local dependency re-exports from outside its library', () {
+    const limitation = 'cache-external-imports: 1 file(s) read through';
+    const ping = 'package:app/src/x.dart::Local.ping';
+
+    setUp(() async {
+      await write('app/pubspec.yaml', 'name: app\n');
+      await write('app/.dart_tool/package_config.json', '''
+{"configVersion": 2, "packages": [
+  {"name": "app", "rootUri": "../", "packageUri": "lib/", "languageVersion": "3.11"},
+  {"name": "dep", "rootUri": "../../dep/", "packageUri": "lib/", "languageVersion": "3.11"}
+]}
+''');
+      await write('dep/pubspec.yaml', 'name: dep\n');
+      // `package:` 라이브러리의 상대 URI는 패키지 밖으로 나가지 못한다 — 패키지
+      // 밖 파일은 `file:` URI로 읽는다.
+      final shared = Uri.file('${sandbox.path}/shared/base.dart');
+      await write('dep/lib/barrel.dart', "export '$shared';\n");
+      await write('shared/base.dart', 'class Base {}\n');
+      await write('app/lib/src/x.dart', '''
+import 'package:dep/barrel.dart';
+
+class Local extends Base {
+  void ping() {}
+}
+''');
+    });
+
+    Future<void> addPing() =>
+        write('shared/base.dart', 'class Base {\n  void ping() {}\n}\n');
+
+    test('is reported and the result is not written to the cache', () async {
+      final root = '${sandbox.path}/app';
+      final cache = _MemoryCache();
+      final index = AnalyzerGraphIndex(cache: cache);
+
+      final first = await index.index(root);
+      expect(first.retentionRoots[ping], isNull);
+      expect(
+        first.limitationDetails.where((line) => line.startsWith(limitation)),
+        hasLength(1),
+      );
+      expect(cache.writes, 0);
+
+      await addPing();
+      final second = await index.index(root);
+
+      expect(second.retentionRoots[ping], RetentionReason.overrideContract);
+      expect(second.retentionRoots, (await fresh(root)).retentionRoots);
+    });
+
+    test('is analyzed again on every incremental run', () async {
+      final root = '${sandbox.path}/app';
+      final cache = IncrementalCache('${sandbox.path}/facts');
+
+      final first = await AnalyzerGraphIndex(incremental: cache).index(root);
+      expect(first.retentionRoots[ping], isNull);
+
+      await addPing();
+      final second = await AnalyzerGraphIndex(incremental: cache).index(root);
+
+      expect(second.retentionRoots[ping], RetentionReason.overrideContract);
+      expect(second.retentionRoots, (await fresh(root)).retentionRoots);
+      expect(
+        second.limitationDetails.where((line) => line.startsWith(limitation)),
+        hasLength(1),
+      );
+    });
+
+    test('a dependency that stays inside its library keeps caching', () async {
+      await write('dep/lib/barrel.dart', "export 'src/base.dart';\n");
+      await write('dep/lib/src/base.dart', 'class Base {}\n');
+      final cache = _MemoryCache();
+
+      final result = await AnalyzerGraphIndex(
+        cache: cache,
+      ).index('${sandbox.path}/app');
+
+      expect(
+        result.limitationDetails.where(
+          (line) => line.startsWith('cache-external-imports:'),
+        ),
+        isEmpty,
+      );
+      expect(cache.writes, greaterThan(0));
+    });
+  });
+
+  group('a generated file in a hidden directory under a source build', () {
+    const generated = 'lib/build/.generated/m.g.dart';
+    const ping = 'project:lib/src/x.dart::Local.ping';
+
+    setUp(() async {
+      await write('app/pubspec.yaml', 'name: demo\n');
+      await write('app/$generated', 'class Base {}\n');
+      await write('app/lib/src/x.dart', '''
+import '../build/.generated/m.g.dart';
+
+class Local extends Base {
+  void ping() {}
+}
+''');
+    });
+
+    Future<void> addPing() =>
+        write('app/$generated', 'class Base {\n  void ping() {}\n}\n');
+
+    test('is in the full-cache key', () async {
+      final root = '${sandbox.path}/app';
+      final cache = _MemoryCache();
+      final index = AnalyzerGraphIndex(cache: cache);
+
+      final first = await index.index(root);
+      expect(first.retentionRoots[ping], isNull);
+      expect(
+        first.limitationDetails.where(
+          (line) => line.startsWith('cache-external-imports:'),
+        ),
+        isEmpty,
+      );
+      expect(cache.writes, greaterThan(0));
+
+      await addPing();
+      final second = await index.index(root);
+
+      expect(second.retentionRoots[ping], RetentionReason.overrideContract);
+      expect(second.retentionRoots, (await fresh(root)).retentionRoots);
+    });
+
+    test('invalidates the incremental facts of its importers', () async {
+      final root = '${sandbox.path}/app';
+      final cache = IncrementalCache('${sandbox.path}/facts');
+
+      await AnalyzerGraphIndex(incremental: cache).index(root);
+      await addPing();
+      final second = await AnalyzerGraphIndex(incremental: cache).index(root);
+
+      expect(second.retentionRoots[ping], RetentionReason.overrideContract);
+    });
+
+    test('is in the captured inputs that impact --before compares', () async {
+      final root = '${sandbox.path}/app';
+      final before = await captureAnalysisInputs(root);
+      expect(before.projectFiles, contains(generated));
+
+      await addPing();
+      final after = await captureAnalysisInputs(root);
+
+      expect(
+        after.projectFiles[generated],
+        isNot(before.projectFiles[generated]),
+      );
+    });
+  });
+
+  group('the build directory of a package nested in a source directory', () {
+    setUp(() async {
+      await write('app/pubspec.yaml', 'name: demo\n');
+      await write('app/lib/demo.dart', 'void demo() {}\n');
+      await write('app/example/pubspec.yaml', 'name: demo_example\n');
+      await write('app/example/lib/main.dart', 'void main() {}\n');
+      await write('app/example/lib/build/kept.dart', 'void kept() {}\n');
+      await write('app/example/build/out.dart', '''
+import 'package:flutter/services.dart';
+
+final channel = MethodChannel('artifact');
+
+void artifact() {}
+''');
+      await write('app/example/lib/build/channel.dart', '''
+import 'package:flutter/services.dart';
+
+final channel = MethodChannel('nested/source');
+''');
+    });
+
+    test('is build output for the key and the captured inputs', () async {
+      final capture = await captureAnalysisInputs('${sandbox.path}/app');
+
+      expect(capture.projectFiles, isNot(contains('example/build/out.dart')));
+      expect(capture.projectFiles, contains('example/lib/build/kept.dart'));
+      expect(capture.projectFiles, contains('example/lib/main.dart'));
+    });
+
+    test('is not an analysis unit', () async {
+      final result = await fresh('${sandbox.path}/app');
+      final sources = {
+        for (final node in result.graph.nodes.values) ?node.sourceUri,
+      };
+
+      expect(sources, isNot(contains('project:example/build/out.dart')));
+      expect(sources, contains('project:example/lib/build/kept.dart'));
+    });
+
+    test('is not scanned by bridges', () async {
+      final channels = [
+        for (final fact in indexBridges('${sandbox.path}/app').facts)
+          if (fact['kind'] == 'channel-create') fact['channel'],
+      ];
+
+      expect(channels, ['nested/source']);
+    });
+
+    test('a file imported from it is outside the cache key', () async {
+      await write('app/example/lib/main.dart', '''
+import '../build/out.dart';
+
+void main() => artifact();
+''');
+      final cache = _MemoryCache();
+
+      final result = await AnalyzerGraphIndex(
+        cache: cache,
+      ).index('${sandbox.path}/app');
+
+      expect(
+        result.limitationDetails.where(
+          (line) => line.startsWith('cache-external-imports: 1 file(s)'),
+        ),
+        hasLength(1),
+      );
+      expect(cache.writes, 0);
+    });
+  });
+
   group('a barrel outside the analyzed units', () {
     Future<void> checkIncremental() async {
       final root = '${sandbox.path}/app';
