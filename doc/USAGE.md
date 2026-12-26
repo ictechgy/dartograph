@@ -316,12 +316,15 @@ Git 조회는 저장소 설정의 명령(filter·fsmonitor·훅, 서브모듈 �
 실행 파일)을 분석할 때 쓴다 — 앱에는 외부 소비자가 없으므로 `main`에서 도달하지
 못하는 공개 선언도 finding으로 보고된다. 진입점·테스트·annotation·`entry_points`
 설정·build_runner·JS/FFI 외부 바인딩·억제 마커 등 나머지 보존 근거는 그대로다.
-보고서는 `closed-app-analysis` limitation으로 이 모드를 명시한다. 외부에 게시되는
+보고서는 `closed-app:` limitation으로 이 모드를 명시한다. 외부에 게시되는
 패키지에 쓰면 공개 API가 소비자 없이 dead로 보고되므로 **게시 라이브러리에는 쓰지
 않는다**. `--report-redundant-public`(이미 공개 선언만을 다른 질문으로 다룸)과의
 결합은 usage(64)다. `baseline --write <file> --closed-app`은 같은 루트 의미로
-finding을 기록하므로 `dead --closed-app --baseline <file>`과 짝이 된다 — 모드를
-다르게 한 baseline은 finding 지문이 어긋나 억제가 적용되지 않는다.
+finding을 기록하므로 `dead --closed-app --baseline <file>`과 짝이 된다. baseline은
+finding의 ID와 종류로 맞추므로 모드를 다르게 한 baseline도 두 모드에 공통인 finding은
+억제한다. `--closed-app`에서만 나오는 finding은 일반 baseline에 없어 새 finding으로
+보고된다. `dartograph.yaml`·analyzer 플러그인·builder factory의 보존은 공개 API 보존보다
+먼저 적용되어 이 모드에서도 남는다.
 
 분석 대상은 패키지 루트의 표준 소스 디렉터리(`lib`·`bin`·`example`·`integration_test`·
 `test`)이고 `main` 진입점은 `lib`·`bin`·`example`에서만 보존한다. 그래서 `web/main.dart`
@@ -724,6 +727,10 @@ JSON 문자열 배열, 1–1000개·1 MiB 이하 정규 파일, `query --batch`�
 코드 1로 만든다(기본 `none`은 항상 0). 출력에는 `coverage` 블록이 있어 **변경 파일만
 확인했을 때 누락됐을** 영향 심볼 수와 목록을 제시한다 — 사전 점검의 가치를 수치로
 남긴다. text·markdown의 coverage 문장은 `--limit`과 상관없이 전체 수를 센다.
+
+`--workspace`에서는 멤버 아래의 테스트 디렉터리(`pkgs/m/test/` 등)도 테스트로 분류한다.
+경로는 스캔 루트 기준이므로 멤버의 테스트는 그 멤버 디렉터리에서 실행한다
+(`(cd pkgs/m && dart test test/m_test.dart)`).
 
 `--format test-list`는 영향받는 테스트 라이브러리의 프로젝트 상대 경로만 한 줄에
 하나씩 낸다 — `dart test`의 인자로 곧바로 쓰는 소비 형식이다. 테스트 선택은
@@ -1201,7 +1208,8 @@ thresholds:
   thresholds 키는 분석 실패(종료 코드 2)다.
 - finding은 검토할 후보와 근거이며 삭제 지시가 아니다.
 - `source-analysis-errors`, `source-unresolved-invocations`, `source-conditional-configuration`은
-  관측된 **파일**의 finding에 붙는다. 특정 선언이 원인이라고 단정하지 않는다.
+  관측된 **파일**의 finding에 붙는다. `source-unresolved-invocations`는 `dynamic`이거나
+  해석되지 않은 수신자의 메서드 호출·속성 접근·인덱스·연산자·함수 호출을 센다. 특정 선언이 원인이라고 단정하지 않는다.
   다른 파일에 관측된 동적 호출도 해당 선언을 사용할 수 있으므로 전역 경고도 유지한다.
   한계 목록이 비어 있어도 분석의 완전성이나 안전한 삭제를 보증하지 않는다.
 - `bridges`는 Flutter services의 직접 import만 채널 provenance로 사용한다. re-export
