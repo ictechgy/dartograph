@@ -143,9 +143,16 @@ runs:
           echo "exit-code=64" >> "$GITHUB_OUTPUT"
           exit 64
         fi
+        if [[ "$report" == *$'\n'* || "$report" == *$'\r'* ]]; then
+          # A line break in the path would add lines to $GITHUB_OUTPUT.
+          echo "dartograph action: output-file must be a single line" >&2
+          echo "exit-code=64" >> "$GITHUB_OUTPUT"
+          exit 64
+        fi
         # 본문에 입력을 삽입하거나 셸로 재평가하지 않는다.
         args_file="$(mktemp)"
-        trap 'rm -f "$args_file"' EXIT
+        diagnostics_file="$(mktemp)"
+        trap 'rm -f "$args_file" "$diagnostics_file"' EXIT
         set +e
         dart "$DARTOGRAPH_ACTION_PATH/tool/parse_action_args.dart" \
           > "$args_file" 2> "$report"
@@ -156,26 +163,46 @@ runs:
             argv+=("$argument")
           done < "$args_file"
           argv+=("$DARTOGRAPH_PACKAGE_ROOT")
+          # The report holds stdout only. The CLI can warn on stderr after a
+          # successful analysis (a failed --record write, for example), and a
+          # warning line inside a JSON or SARIF report makes it unparseable.
           dart pub global run dartograph:dartograph "${argv[@]}" \
-            > "$report" 2>&1
+            > "$report" 2> "$diagnostics_file"
           status=$?
+          if [[ ("$status" -eq 2 || "$status" -eq 64) && ! -s "$report" ]]; then
+            # A failed run printed no report: keep its diagnostics as the
+            # report so the uploaded artifact still explains the failure.
+            cat "$diagnostics_file" > "$report"
+            : > "$diagnostics_file"
+          fi
         fi
         set -e
         echo "exit-code=$status" >> "$GITHUB_OUTPUT"
         echo "output-file=$report" >> "$GITHUB_OUTPUT"
+        failed=false
         if [[ "$status" -eq 2 || "$status" -eq 64 ]]; then
-          # Surface configuration/analysis failures in the job log; the report
-          # alone can hide them behind an artifact. The report can echo
-          # repository text (configuration keys, paths), so workflow command
-          # processing stays paused around it under an unguessable token: a
-          # `::error` or `::add-mask` line in it remains plain log text.
+          failed=true
+        fi
+        if [[ "$failed" == true || -s "$diagnostics_file" ]]; then
+          # Surface configuration/analysis failures and CLI warnings in the job
+          # log; the report alone can hide them behind an artifact. Both can
+          # echo repository text (configuration keys, paths), so workflow
+          # command processing stays paused around them under an unguessable
+          # token: a `::error` or `::add-mask` line remains plain log text.
           token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" || token=''
           if [[ -n "$token" ]]; then
             echo "::stop-commands::$token" >&2
-            cat "$report" >&2
-            # Resume at the start of a line even if the report lacks a final
-            # newline.
-            [[ -z "$(tail -c 1 "$report")" ]] || echo >&2
+            for echoed in "$report" "$diagnostics_file"; do
+              # A successful run echoes only its stderr, not the report.
+              if [[ "$echoed" == "$report" && "$failed" != true ]]; then
+                continue
+              fi
+              [[ -s "$echoed" ]] || continue
+              cat "$echoed" >&2
+              # Resume at the start of a line even if the text lacks a final
+              # newline.
+              [[ -z "$(tail -c 1 "$echoed")" ]] || echo >&2
+            done
             echo "::$token::" >&2
           else
             # Echoing without a token is unsafe; still propagate the exit code.
