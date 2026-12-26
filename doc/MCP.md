@@ -378,7 +378,7 @@ CLI 출력이 온다. 분석 실패(2)·사용 오류(64)는 `isError: true`다.
 | `-32700` | 줄이 유효한 JSON이 아님 | `null` |
 | `-32600` | 메시지가 객체가 아님, 또는 `id`가 있는데 `method`가 없음 | 메시지의 `id`(없으면 `null`) |
 | `-32601` | 알 수 없는 메서드 | 요청 `id` |
-| `-32602` | `tools/call`·`resources/read`·`prompts/get`의 `params` 누락·비객체, 비문자열 `name`/`uri`, 알 수 없는 도구·프롬프트, 필수 인자 누락, `tools/call`의 `arguments`가 도구의 `inputSchema`와 맞지 않음(스키마에 없는 키, 타입이 다른 값, 객체가 아닌 `arguments`. 불리언은 문자열 `"true"`·`"false"`도 받는다) | 요청 `id` |
+| `-32602` | `tools/call`·`resources/read`·`prompts/get`의 `params` 누락·비객체, 비문자열 `name`/`uri`, 알 수 없는 도구·프롬프트, 필수 인자 누락, `tools/call`의 `arguments`가 도구의 `inputSchema`와 맞지 않음(스키마에 없는 키, 타입이 다른 값, 객체가 아닌 `arguments`. 불리언은 JSON `true`·`false`만 받고 `null`과 문자열 `"true"`·`"false"`는 거부한다) | 요청 `id` |
 | `-32002` | 알 수 없는 리소스 URI | 요청 `id` |
 | `-32603` | 도구 실행 중 예상 못 한 예외(진단은 stderr) | 요청 `id` |
 

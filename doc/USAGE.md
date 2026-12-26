@@ -179,7 +179,10 @@ pub이 넣는데 분석하지 않는 것은 이름을 대거나 세고 조용히
 있어 **키만** 남긴다. CLI가 받지 않는 `--key=value` 형식으로 실패한 실행도 인라인
 값은 남기지 않고 플래그 이름만 기록한다(`--env=`·`--dart-define=`은 KEY만). 값을
 받지 않는 스위치는 `true`로 기록한다. 파일은 append-only다 — 기존 줄을 다시 쓰거나
-지우지 않는다.
+지우지 않는다. `HEAD`는 명령이 분석한 패키지 루트에서 읽는다 — 루트를 옵션 앞에 써도
+(`dead ROOT --format json --record L`) 같다. 한 줄은 1 MiB까지다. 문제 식별자가 그보다
+많으면 앞부분만 싣고 뺀 수를 `failedItemsOmitted`에 적으며 stderr에 한 줄로 알린다
+(`history` text는 `failed-omitted=N`). 식별자를 모두 빼도 넘는 항목은 쓰지 않는다.
 
 `history --ledger <dir> [--commit <sha>] [--format text|json]`가 원장을 읽어
 되돌려준다. `--commit`은 그 SHA의 실행만 고른다. 쓰기가 중단돼 마지막 줄이 잘리면
@@ -465,6 +468,13 @@ finding으로 보고한다. 구조적 일치일 뿐 의미적 동등성은 검�
 불리는지 모른다). 다시 대입되는 mutable 최상위 변수·필드는 초기값을 믿지 않고, 메서드
 안의 `this.ch = …`는 그 메서드 안에서만 값이다. 초기식 없는 필드는 선언 안의 쓰기가
 채널 생성식 하나뿐일 때(`late final ch;` + 생성자의 대입, 생성자 초기자) 그 값으로 읽는다.
+그 생성식의 인자가 선언 안의 매개변수·지역 변수와 같은 이름을 쓰면 읽지 않는다
+(`C(String name) : ch = MethodChannel(name)`의 `name`은 최상위 상수가 아니다). `try` 뒤에는
+본문과 모든 catch 절이 같은 값을 남길 때만 값을 믿고, `switch` 식의 arm·collection `if`·
+`&&`·`||`·`??`의 오른쪽은 실행되지 않을 수 있는 경로로, `for`의 갱신식은 본문 뒤로 본다.
+메서드가 필드·최상위 변수에 대입한 값은 호출·`await` 뒤에 믿지 않는다(`ch = a; update();
+ch.invokeMethod(…)` — `update()`가 다시 대입할 수 있다). 선언에서 고정된 값, 지역 변수,
+채널로 확인된 수신자의 호출은 그대로다.
 구문 스캔이라 다른 파일에서 그 필드를 쓰거나 하위 타입이 재정의하는 경우는 보지 못한다.
 `bridges --events`는 같은 opt-in 형태로 EventChannel `receiveBroadcastStream`
 호출만 bridge-facts v2(`transport: event-channel`, `kind: stream-listen`)로 낸다.
@@ -528,6 +538,13 @@ SQL 텍스트의 같은 문장 CTE 이름, `EXTRACT(YEAR FROM d)` 같은 함수 
 인자는 사용 지점의 어휘 범위에서 가장 가까운 같은 파일 선언이 `const`·`final` 문자열
 리터럴 변수일 때만 그 값으로 읽는다 — 매개변수·catch 변수·패턴 변수·루프 변수·getter·
 메서드가 그 이름을 가리거나, 다른 클래스의 필드·다른 함수의 지역 상수뿐이면 동적이다.
+인스턴스 필드는 스캔한 소스의 하위 타입이 그 이름을 바꿀 수 없을 때만 값이다 — `class B
+extends A`가 `table`을 재정의하면 물려받은 `A.run`의 `table`은 `B.table`이라 동적이다
+(하위 타입은 파일을 넘어 이름으로 찾고 mixin·클래스 별칭·typedef를 거친다. 프로젝트 밖
+mixin을 섞은 하위 타입, 이름이 같은 선언이 둘인 타입도 동적이다. 스캔하지 않은 패키지의
+하위 타입은 보지 못한다). `static` 필드와 최상위·지역 상수는 가상이 아니다. 순서는 Dart의
+이름 찾기와 같아, 멤버를 물려받기만 한 클래스에서는 같은 파일의 최상위 선언이 먼저 잡힌다.
+컬럼 이름(`method`)은 escape하지 않고 쓴 그대로 낸다.
 비리터럴 SQL·테이블
 인자·미해석 SQL 피연산자는 원문 요약을 channel로 한 `dynamic: true` 사실로 남기고
 `dynamic-relation-names`로 센다 — isthmus는 동적 사실을 직접 세어 "선언됐지만 안 쓰는

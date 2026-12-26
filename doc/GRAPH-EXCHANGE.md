@@ -239,7 +239,9 @@ class CameraBridge {
     키워드의 발화에만 적용된다.
 - 이름 escape: SQL 텍스트와 API 인자의 `.`는 한정자다. 인용 식별자 안의 `.`와 drift
   `tableName`·floor `tableName`처럼 한 식별자로 주어진 이름의 `.`는 `%2E`, `%`는
-  `%25`로 escape한다.
+  `%25`로 escape한다. escape는 관계 이름(`channel`)의 세그먼트에만 한다. 컬럼 이름
+  (`method`: floor `@ColumnInfo(name:)`, drift `.named(…)`, sqflite 컬럼)은 쓴 그대로
+  싣는다 — `a.b%`는 `a.b%`이고, 문자 그대로의 `%C3%A4`도 바꾸지 않는다.
 - `dynamic: true`의 `channel`은 비리터럴 표현식이나 미해석 SQL의 원문 요약(공백 접음,
   최대 160자)이다. 보간 문자열의 선행 literal이 있으면 `channelPrefix`로 싣는다.
 - `symbol.qualifiedName`은 bridges와 같은 어휘적 귀속이다. drift 테이블·컬럼과 floor

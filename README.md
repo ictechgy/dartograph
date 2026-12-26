@@ -440,7 +440,10 @@ Limitations:
   skipped as build output). A file read through a relative import or `part`
   from outside the package root, or from a hidden or root `build` directory,
   is outside the key: the result is then not cached and a
-  `cache-external-imports:` limitation counts those files.
+  `cache-external-imports:` limitation counts those files. The same holds for
+  a `file:` library outside the package root that a dependency re-exports.
+  The `build/` directory of a package nested in a source directory (next to
+  `example/pubspec.yaml`) is build output too.
 - Symbolic links inside the project are followed like the analyzer does, but a
   directory reached through links is read only once. When several link paths
   resolve to the same directory, only the first in name order is analyzed; a
