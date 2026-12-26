@@ -491,6 +491,174 @@ printf '{"findings":[{"kind":"declaration","source":"project:lib/a.dart","line":
       expect(second.dup, isEmpty);
     });
   });
+
+  group('resolveCliExecutable', () {
+    bool only(Set<String> files, String path) => files.contains(path);
+
+    test('이름은 PATH의 절대 경로 디렉터리에서만 찾는다', () {
+      // 빈 항목과 상대 항목은 cwd(패키지 루트) 기준으로 풀리므로 보지 않는다.
+      final seen = <String>[];
+      final resolved = resolveCliExecutable(
+        'dartograph',
+        searchPath: ':.:bin:/opt/tools:/usr/local/bin:',
+        isWindows: false,
+        isFile: (path) {
+          seen.add(path);
+          return path == '/usr/local/bin/dartograph';
+        },
+      );
+      expect(resolved, '/usr/local/bin/dartograph');
+      expect(seen, ['/opt/tools/dartograph', '/usr/local/bin/dartograph']);
+    });
+
+    test('절대 경로는 그대로, 상대 경로와 빈 값은 거부한다', () {
+      String? resolve(String value) => resolveCliExecutable(
+        value,
+        searchPath: '/usr/bin',
+        isWindows: false,
+        isFile: (_) => true,
+      );
+      expect(resolve('/opt/dartograph'), '/opt/dartograph');
+      expect(resolve('./dartograph'), isNull);
+      expect(resolve('tools/dartograph'), isNull);
+      expect(resolve(r'tools\dartograph'), isNull);
+      expect(resolve('  '), isNull);
+      expect(resolve('a\u0000b'), isNull);
+    });
+
+    test('PATH에 절대 경로 디렉터리가 없으면 기본 경로를 본다', () {
+      expect(
+        resolveCliExecutable(
+          'dartograph',
+          searchPath: '.:',
+          isWindows: false,
+          isFile: (path) => only({'/bin/dartograph'}, path),
+        ),
+        '/bin/dartograph',
+      );
+      expect(
+        resolveCliExecutable(
+          'dartograph',
+          searchPath: null,
+          isWindows: false,
+          isFile: (_) => false,
+        ),
+        isNull,
+      );
+      expect(cliSearchPath(':.:bin'), '/usr/bin:/bin');
+      expect(cliSearchPath('/a::./b:/c'), '/a:/c');
+    });
+
+    test('Windows에서는 절대 경로 디렉터리의 .com·.exe 후보를 찾는다', () {
+      String? resolve(String value, Set<String> files) => resolveCliExecutable(
+        value,
+        searchPath: r'.;"C:\Program Files\dart\";bin;D:/tools',
+        isWindows: true,
+        isFile: (path) => only(files, path),
+      );
+      expect(
+        resolve('dartograph', {r'C:\Program Files\dart\dartograph.exe'}),
+        r'C:\Program Files\dart\dartograph.exe',
+      );
+      expect(
+        resolve('dartograph.bat', {r'D:/tools\dartograph.bat'}),
+        r'D:/tools\dartograph.bat',
+      );
+      expect(resolve('dartograph', {r'bin\dartograph.exe'}), isNull);
+      expect(resolve(r'C:\x\dartograph.exe', {}), r'C:\x\dartograph.exe');
+      expect(resolve(r'\\server\share\d.exe', {}), r'\\server\share\d.exe');
+      expect(resolve(r'tools\dartograph.exe', {}), isNull);
+      expect(resolve('C:dartograph', {}), isNull);
+    });
+  });
+
+  group('ReportCache 실행 경계', () {
+    late Directory base;
+
+    setUp(() async {
+      ReportCache.clear();
+      base = await Directory.systemTemp.createTemp('dgplug_boundary_');
+    });
+
+    tearDown(() async {
+      await ReportCache.debugWaitForRefreshes();
+      ReportCache.clear();
+      await base.delete(recursive: true);
+    });
+
+    test('상대 경로 실행 파일은 패키지 안 파일을 실행하지 않는다', () async {
+      final root = _createPackage(base, 'pkg');
+      final marker = File('${base.path}/ran');
+      // 저장소가 커밋해 둔 `dartograph`다. cwd가 패키지 루트라 상대 경로면 실행된다.
+      final planted = File('${root.path}/dartograph')
+        ..writeAsStringSync(
+          '#!/bin/sh\necho ran > "${marker.path}"\n'
+          'printf \'{"findings":[]}\'\n',
+        );
+      await Process.run('chmod', ['+x', planted.path]);
+      ReportCache.debugExecutable = './dartograph';
+
+      expect(ReportCache.reportFor(root.path), isNull);
+      expect(marker.existsSync(), isFalse);
+    });
+
+    test('CLI와 그 자손은 상대 PATH 항목 없이 실행된다', () async {
+      final root = _createPackage(base, 'pkg');
+      final seen = File('${base.path}/path');
+      ReportCache.debugExecutable = await _writeScript(
+        base,
+        'printf \'%s\' "\$PATH" > "${seen.path}"\n'
+        'printf \'{"findings":[]}\'\n',
+      );
+
+      expect(ReportCache.reportFor(root.path), isNotNull);
+      final entries = seen.readAsStringSync().split(':');
+      expect(entries, isNotEmpty);
+      expect(entries.every((entry) => entry.startsWith('/')), isTrue);
+    });
+
+    test('끝나지 않는 CLI는 첫 적재를 제한 시간에서 끊는다', () async {
+      final root = _createPackage(base, 'pkg');
+      final late = File('${base.path}/late');
+      ReportCache.debugExecutable = await _writeScript(
+        base,
+        'sleep 30\necho late > "${late.path}"\n',
+      );
+      ReportCache.debugRunTimeout = const Duration(seconds: 1);
+      final watch = Stopwatch()..start();
+
+      // dead와 dup이 차례로 1초씩에서 끊긴다.
+      expect(ReportCache.reportFor(root.path), isNull);
+
+      expect(watch.elapsed, lessThan(const Duration(seconds: 20)));
+      expect(late.existsSync(), isFalse);
+    });
+
+    test('끝나지 않는 CLI는 백그라운드 갱신도 제한 시간에서 끊는다', () async {
+      final root = _createPackage(base, 'pkg');
+      final mode = File('${base.path}/mode')..writeAsStringSync('fast');
+      ReportCache.debugExecutable = await _writeScript(
+        base,
+        'if [ "\$(cat "${mode.path}")" = slow ]; then sleep 30; fi\n'
+        'printf \'{"findings":[]}\'\n',
+      );
+      var now = DateTime.utc(2026);
+      ReportCache.debugNow = () => now;
+      expect(ReportCache.reportFor(root.path), isNotNull);
+
+      mode.writeAsStringSync('slow');
+      File('${root.path}/lib/a.dart').writeAsStringSync('void changed() {}\n');
+      ReportCache.debugRunTimeout = const Duration(milliseconds: 500);
+      now = now.add(const Duration(seconds: 31));
+      final watch = Stopwatch()..start();
+      ReportCache.reportFor(root.path);
+      await ReportCache.debugWaitForRefreshes();
+
+      expect(watch.elapsed, lessThan(const Duration(seconds: 20)));
+      // 두 명령이 모두 끊겨 보고 부재(실패)로 남는다.
+      expect(ReportCache.reportFor(root.path), isNull);
+    });
+  });
 }
 
 /// [body]를 본문으로 하는 실행 가능한 sh 스크립트를 [directory]에 만든다.

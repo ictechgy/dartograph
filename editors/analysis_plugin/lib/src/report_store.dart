@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 /// 한 발견의 파일 위치와 근거 메시지다. analyzer 타입에 의존하지 않는다.
 final class PluginFinding {
@@ -196,6 +197,7 @@ abstract final class ReportCache {
     _entries.clear();
     debugExecutable = null;
     debugNow = null;
+    debugRunTimeout = null;
   }
 
   /// 테스트가 실행 파일을 지정한다 — Platform.environment는 수정할 수 없어
@@ -373,16 +375,174 @@ abstract final class ReportCache {
     root,
   ];
 
+  /// CLI 한 번의 실행 제한 시간이다. 리뷰가 잰 447파일 패키지의 콜드 첫 적재
+  /// (약 35초)보다 넉넉하게 둔다. 테스트는 [debugRunTimeout]으로 줄인다.
+  static const _runTimeout = Duration(minutes: 5);
+
+  /// 테스트가 실행 제한 시간을 지정한다.
+  static Duration? debugRunTimeout;
+
+  static Duration get _effectiveRunTimeout => debugRunTimeout ?? _runTimeout;
+
+  /// 실행할 CLI의 절대 경로다. 실행할 수 없으면 null이다.
+  static String? _resolvedExecutable() => resolveCliExecutable(
+    _executable,
+    searchPath: Platform.environment['PATH'],
+    isWindows: Platform.isWindows,
+  );
+
+  /// CLI와 그 자손에게 줄 환경 덮어쓰기다([cliSearchPath]). Windows는 덮지 않는다.
+  static Map<String, String>? _childEnvironment() => Platform.isWindows
+      ? null
+      : {'PATH': cliSearchPath(Platform.environment['PATH'])};
+
+  /// 첫 적재의 동기 실행이다.
+  ///
+  /// Dart에는 동기 실행을 제한 시간으로 끊는 API가 없다. POSIX에서는 `/bin/sh`가
+  /// CLI를 띄우고 제한 시간 뒤 TERM, 2초 뒤 KILL을 보내는 감시를 함께 돌린다 —
+  /// CLI가 멈춰도 플러그인 isolate가 무기한 막히지 않는다. CLI의 stdout은 파이프가
+  /// 아니라 플러그인만 읽는 임시 파일로 받는다. 끊긴 CLI의 자손(pub wrapper가 띄운
+  /// `dart` 등)이 파이프를 쥐고 있으면 동기 실행이 그 EOF를 기다리기 때문이다.
+  /// 그 자손까지 끝내지는 못한다(sh에는 프로세스 그룹을 만드는 이식성 있는 방법이
+  /// 없다). Windows에는 이 감시가 없어 첫 적재의 제한 시간이 없다(백그라운드
+  /// 갱신에는 있다).
   static Map<String, Object?>? _runSync(String command, String root) {
+    final executable = _resolvedExecutable();
+    if (executable == null) return null;
+    final arguments = _arguments(command, root);
+    Directory? scratch;
     try {
-      final result = Process.runSync(
-        _executable,
+      final String text;
+      final int exitCode;
+      if (Platform.isWindows) {
+        final result = Process.runSync(
+          executable,
+          arguments,
+          workingDirectory: root,
+          stdoutEncoding: utf8,
+        );
+        exitCode = result.exitCode;
+        text = result.stdout as String;
+      } else {
+        // 사용자만 읽는 새 디렉터리(0700) 안에 둔다.
+        scratch = Directory.systemTemp.createTempSync('dartograph_plugin_');
+        final output = File('${scratch.path}/stdout');
+        final result = Process.runSync(
+          '/bin/sh',
+          [
+            '-c',
+            _watchdogScript,
+            'dartograph-watchdog',
+            '${_effectiveRunTimeout.inSeconds}',
+            output.path,
+            executable,
+            ...arguments,
+          ],
+          workingDirectory: root,
+          environment: _childEnvironment(),
+        );
+        exitCode = result.exitCode;
+        if (exitCode != 0 && exitCode != 1) return null;
+        text = output.readAsStringSync();
+      }
+      if (exitCode != 0 && exitCode != 1) return null;
+      final decoded = jsonDecode(text);
+      return decoded is Map ? decoded.cast<String, Object?>() : null;
+    } on ProcessException {
+      return null;
+    } on FileSystemException {
+      return null;
+    } on FormatException {
+      return null;
+    } finally {
+      try {
+        scratch?.deleteSync(recursive: true);
+      } on FileSystemException {
+        // 임시 디렉터리 정리 실패는 보고와 무관하다.
+      }
+    }
+  }
+
+  /// `$1`초 안에 끝나지 않는 `$3…` 명령을 종료시키고 그 종료 코드로 끝난다.
+  /// 명령의 stdout은 `$2` 파일로 간다.
+  ///
+  /// 감시는 1초씩 잔다. 명령이 일찍 끝나면 sh가 감시를 끝내고, 남는 것은 길어야
+  /// 1초짜리 `sleep` 하나다. 백그라운드 명령의 stdin은 sh가 `/dev/null`로 둔다.
+  static const _watchdogScript =
+      r'limit=$1; output=$2; shift 2; '
+      r'"$@" >"$output" 2>/dev/null & child=$!; '
+      r'( waited=0; while [ "$waited" -lt "$limit" ]; do '
+      r'sleep 1; waited=$((waited + 1)); done; '
+      r'kill -TERM "$child"; sleep 2; kill -KILL "$child" ) '
+      r'</dev/null >/dev/null 2>&1 & watchdog=$!; '
+      r'wait "$child"; status=$?; kill -TERM "$watchdog" 2>/dev/null; '
+      r'exit "$status"';
+
+  /// 한 명령을 실행해 JSON 문서를 돌려준다. 실패(실행 불가·분석 오류·파싱
+  /// 실패·제한 시간 초과)는 null이다 — 보고 부재를 "발견 없음"과 섞지 않기
+  /// 위해 구분한다.
+  ///
+  /// 제한 시간을 넘기면 CLI를 종료시키고(TERM, 2초 뒤 KILL) 파이프의 EOF를 더
+  /// 기다리지 않는다. 자손이 파이프를 쥐고 있어도 갱신 자리가 풀린다.
+  static Future<Map<String, Object?>?> _run(String command, String root) async {
+    final executable = _resolvedExecutable();
+    if (executable == null) return null;
+    try {
+      final process = await Process.start(
+        executable,
         _arguments(command, root),
         workingDirectory: root,
-        stdoutEncoding: utf8,
+        environment: _childEnvironment(),
       );
-      if (result.exitCode != 0 && result.exitCode != 1) return null;
-      final decoded = jsonDecode(result.stdout as String);
+      unawaited(
+        process.stdin.close().then<void>((_) {}, onError: (Object _) {}),
+      );
+      final bytes = BytesBuilder(copy: false);
+      final finished = Completer<int?>();
+      var remaining = 3;
+      int? exitCode;
+      void part() {
+        if (--remaining == 0 && !finished.isCompleted) {
+          finished.complete(exitCode);
+        }
+      }
+
+      final stdoutSubscription = process.stdout.listen(
+        bytes.add,
+        onDone: part,
+        onError: (Object _) => part(),
+        cancelOnError: true,
+      );
+      final stderrSubscription = process.stderr.listen(
+        (_) {},
+        onDone: part,
+        onError: (Object _) => part(),
+        cancelOnError: true,
+      );
+      unawaited(
+        process.exitCode.then((code) {
+          exitCode = code;
+          part();
+        }),
+      );
+      final timer = Timer(_effectiveRunTimeout, () {
+        if (finished.isCompleted) return;
+        finished.complete(null);
+        process.kill();
+        Timer(const Duration(seconds: 2), () {
+          if (exitCode == null) process.kill(ProcessSignal.sigkill);
+        });
+      });
+      final observed = await finished.future;
+      timer.cancel();
+      if (observed == null) {
+        await stdoutSubscription.cancel();
+        await stderrSubscription.cancel();
+        return null;
+      }
+      // 0과 1(발견)만 정상 결과다.
+      if (observed != 0 && observed != 1) return null;
+      final decoded = jsonDecode(utf8.decode(bytes.takeBytes()));
       return decoded is Map ? decoded.cast<String, Object?>() : null;
     } on ProcessException {
       return null;
@@ -390,26 +550,110 @@ abstract final class ReportCache {
       return null;
     }
   }
+}
 
-  /// 한 명령을 실행해 JSON 문서를 돌려준다. 실패(실행 불가·분석 오류·파싱
-  /// 실패)는 null이다 — 보고 부재를 "발견 없음"과 섞지 않기 위해 구분한다.
-  static Future<Map<String, Object?>?> _run(String command, String root) async {
-    try {
-      final result = await Process.run(
-        _executable,
-        _arguments(command, root),
-        workingDirectory: root,
-        stdoutEncoding: utf8,
-      );
-      // 0과 1(발견)만 정상 결과다.
-      if (result.exitCode != 0 && result.exitCode != 1) return null;
-      final decoded = jsonDecode(result.stdout as String);
-      return decoded is Map ? decoded.cast<String, Object?>() : null;
-    } on ProcessException {
-      return null;
-    } on FormatException {
-      return null;
+/// POSIX에서 PATH가 없거나 절대 경로 디렉터리가 하나도 없을 때 쓰는 값이다.
+const _defaultPosixPath = '/usr/bin:/bin';
+
+/// PATH 값 [searchPath]에서 절대 경로 디렉터리만 남긴 POSIX PATH다.
+///
+/// 빈 항목(앞뒤·연속 `:`)과 상대 항목(`.`·`node_modules/.bin`)은 execvp와 셸이
+/// cwd 기준으로 푼다. 플러그인은 cwd를 패키지 루트로 두고 CLI를 실행하므로, 그런
+/// 항목이 남으면 저장소가 `dartograph`·`sh`·`dart`·`git` 이름으로 커밋한 파일이
+/// 실행된다. VS Code 확장의 `childEnvironment`와 같은 규칙이다.
+String cliSearchPath(String? searchPath) {
+  final directories = [
+    for (final directory in (searchPath ?? '').split(':'))
+      if (directory.startsWith('/')) directory,
+  ];
+  return directories.isEmpty ? _defaultPosixPath : directories.join(':');
+}
+
+/// 실행 파일 설정 [configured]를 실행할 절대 경로로 바꾼다. 실행할 수 없으면
+/// null이다.
+///
+/// 절대 경로는 그대로 받는다. 경로 구분자가 든 상대 경로(`./x`·`tools/x`)는
+/// cwd인 패키지 루트 기준으로 풀려 저장소의 파일을 실행하게 되므로 거부한다.
+/// 이름만 준 값은 [searchPath]의 절대 경로 디렉터리에서 직접 찾아 그 절대 경로를
+/// 돌려준다 — 이름을 그대로 넘기면 POSIX의 execvp는 PATH의 빈·상대 항목을,
+/// Windows는 PATH보다 먼저 cwd를 본다. VS Code 확장의 `resolveExecutable`과 같은
+/// 규칙이다.
+///
+/// [isFile]은 후보가 실행할 정규 파일인지 묻는 주입점이다(기본은 파일 시스템).
+String? resolveCliExecutable(
+  String configured, {
+  required String? searchPath,
+  required bool isWindows,
+  bool Function(String path)? isFile,
+}) {
+  if (configured.trim().isEmpty || configured.contains('\u0000')) return null;
+  final exists = isFile ?? (isWindows ? _isRegularFile : _isExecutableFile);
+  final hasSeparator = configured.contains('/') || configured.contains(r'\');
+  if (isWindows) {
+    if (_isAbsoluteWindowsPath(configured)) return configured;
+    if (hasSeparator || configured.contains(':')) return null;
+    final dot = configured.lastIndexOf('.');
+    final hasExtension = dot != -1 && dot < configured.length - 1;
+    for (final entry in (searchPath ?? '').split(';')) {
+      final directory = _unquoted(entry);
+      if (!_isAbsoluteWindowsPath(directory)) continue;
+      for (final candidate in [
+        if (hasExtension) configured,
+        '$configured.com',
+        '$configured.exe',
+      ]) {
+        final joined = directory.endsWith(r'\') || directory.endsWith('/')
+            ? '$directory$candidate'
+            : '$directory${r'\'}$candidate';
+        if (exists(joined)) return joined;
+      }
     }
+    return null;
+  }
+  if (configured.startsWith('/')) return configured;
+  if (hasSeparator) return null;
+  for (final directory in cliSearchPath(searchPath).split(':')) {
+    final joined = directory.endsWith('/')
+        ? '$directory$configured'
+        : '$directory/$configured';
+    if (exists(joined)) return joined;
+  }
+  return null;
+}
+
+/// PATH 항목을 감싼 따옴표 한 쌍을 벗긴다(Windows PATH에 흔하다).
+String _unquoted(String entry) {
+  var value = entry;
+  if (value.startsWith('"') || value.startsWith("'")) {
+    value = value.substring(1);
+  }
+  if (value.endsWith('"') || value.endsWith("'")) {
+    value = value.substring(0, value.length - 1);
+  }
+  return value;
+}
+
+/// 드라이브 절대 경로(`C:\x`·`C:/x`)나 UNC 경로인지 본다.
+bool _isAbsoluteWindowsPath(String value) =>
+    RegExp(r'^[A-Za-z]:[\\/]').hasMatch(value) ||
+    value.startsWith(r'\\') ||
+    value.startsWith('//');
+
+bool _isRegularFile(String path) {
+  try {
+    return FileSystemEntity.typeSync(path) == FileSystemEntityType.file;
+  } on FileSystemException {
+    return false;
+  }
+}
+
+/// [path]가 누군가 실행할 수 있는 정규 파일이면 true다(링크는 따라간다).
+bool _isExecutableFile(String path) {
+  try {
+    final stat = FileStat.statSync(path);
+    return stat.type == FileSystemEntityType.file && stat.mode & 0x49 != 0;
+  } on FileSystemException {
+    return false;
   }
 }
 
