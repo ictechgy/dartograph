@@ -133,17 +133,16 @@ BridgeIndexResult indexBridges(
     );
     String? importedConstant(String name) =>
         constantResolver.resolve(entity.path, name);
-    // aux 채널의 초기값 신뢰 게이트 — 유닛 단위 재대입 관측이 필요한 유일한
-    // 데이터이므로 opt-in 모드에서만 계산한다.
-    final assignedNames = messages || events
-        ? _assignedNamesIn(parsed.unit)
-        : _AssignedNames();
+    // 채널 변수의 초기값 신뢰 게이트 — mutable 최상위 변수·필드는 유닛 어디서든
+    // 다시 대입될 수 있어 재대입 관측 없이는 초기값을 믿지 못한다.
+    final assignedNames = _assignedNamesIn(parsed.unit);
     final rootDeclaredNames = rootNames.names;
     final rootChannels = _topLevelChannels(
       parsed.unit,
       constants,
       flutterPrefixes,
       rootDeclaredNames,
+      assignedNames,
       importedConstant,
     );
     final visitor = _BridgeVisitor(
@@ -346,6 +345,23 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   final List<Map<String, _BridgeName>> _channelScopes;
   final List<Map<String, _BridgeName>> _auxChannelScopes;
   final List<Map<String, _BridgeName>> _auxFieldScopes = [];
+
+  /// 감싸는 선언들의 MethodChannel 필드 스코프다([_auxFieldScopes]와 짝).
+  final List<Map<String, _BridgeName>> _fieldScopes = [];
+
+  /// 가장 바깥 함수(메서드·생성자·최상위 함수)의 첫 지역 스코프 색인이다. 함수
+  /// 밖에서는 null이다.
+  int? _localBase;
+
+  /// 안쪽 함수(클로저·지역 함수)들의 첫 스코프 색인이다. 이 색인보다 앞의
+  /// 스코프에서 찾은 변수는 그 함수가 캡처한 것이다.
+  final List<int> _nestedBases = [];
+
+  /// 지금 가장 바깥 함수 본문 어디서든 다시 대입되는 이름이다.
+  Set<String> _assignedInFunction = const {};
+
+  /// 그 가운데 안쪽 함수 본문에서 다시 대입되는 이름이다.
+  Set<String> _assignedInNested = const {};
   final List<Map<String, _BridgeName>> _stringConstantScopes;
   final List<Set<String>> _declaredNameScopes;
   final facts = <Map<String, Object?>>[];
@@ -410,7 +426,10 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
     bool ownsAuxFields = false,
   }) {
     _pushScope();
-    if (ownsAuxFields) _auxFieldScopes.add(_auxChannelScopes.last);
+    if (ownsAuxFields) {
+      _auxFieldScopes.add(_auxChannelScopes.last);
+      _fieldScopes.add(_channelScopes.last);
+    }
     try {
       // 본문을 방문하기 전에 멤버 필드의 채널·문자열 상수를 먼저 등록한다.
       // analyzer는 선언을 소스 순서로 방문하므로 `static final _c = MethodChannel(...)`이
@@ -420,7 +439,10 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
       prescan();
       visitChildren();
     } finally {
-      if (ownsAuxFields) _auxFieldScopes.removeLast();
+      if (ownsAuxFields) {
+        _auxFieldScopes.removeLast();
+        _fieldScopes.removeLast();
+      }
       _popScope();
     }
   }
@@ -436,8 +458,13 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   ///
   /// mutable 필드의 선언 초기값은 본문 밖 대입·생성자 초기자·initializing
   /// formal·cascade로도 바뀔 수 있어 그대로는 믿지 못한다. 유닛 전체를 훑어 만든
-  /// 재대입 이름 집합에 없는 필드만 초기값으로 등록한다. MethodChannel 채널은
-  /// 기존처럼 재대입 여부와 무관하게 초기값을 등록한다(v1 의미 유지).
+  /// 재대입 이름 집합에 없는 필드만 초기값으로 등록한다. MethodChannel도 같은
+  /// 게이트를 쓴다 — 어느 메서드가 먼저 불리는지 모르므로 소스 순서상 마지막
+  /// 대입을 다른 메서드의 값으로 믿지 않는다.
+  ///
+  /// 초기식 없는 MethodChannel 필드는 선언 안의 쓰기가 채널 생성식 하나뿐이면
+  /// 그 값을 등록한다(`late final ch;` + 생성자의 `ch = MethodChannel(…)`,
+  /// 생성자 초기자 `: ch = MethodChannel(…)`). 읽을 수 있는 값이 그것뿐이다.
   void _prescanFields(List<ClassMember> members) {
     final variables = <VariableDeclaration>[];
     for (final field in members.whereType<FieldDeclaration>()) {
@@ -454,9 +481,22 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
       member.accept(enclosing);
     }
     for (final variable in variables) {
-      final channel = _channelCreatedBy(variable.initializer);
-      if (channel != null) {
-        _channelScopes.last[variable.name.lexeme] = channel;
+      final name = variable.name.lexeme;
+      final written =
+          enclosing.names.contains(name) ||
+          _assignedNames.fields.contains(name);
+      if (variable.initializer != null) {
+        if (variable.isFinal || variable.isConst || !written) {
+          final channel = _channelCreatedBy(variable.initializer);
+          if (channel != null) _channelScopes.last[name] = channel;
+        }
+      } else if (!_assignedNames.fields.contains(name) &&
+          !enclosing.shadowed.contains(name)) {
+        final writes = enclosing.writes[name];
+        final channel = writes != null && writes.length == 1
+            ? _channelCreatedBy(writes.single)
+            : null;
+        if (channel != null) _channelScopes.last[name] = channel;
       }
       if (variable.isFinal ||
           variable.isConst ||
@@ -488,16 +528,7 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   @override
   void visitFunctionDeclaration(FunctionDeclaration node) {
     _declare(node.name.lexeme);
-    final savedBasicChannels = _auxFieldScopes.isNotEmpty
-        ? _snapshotAuxChannels()
-        : null;
-    try {
-      super.visitFunctionDeclaration(node);
-    } finally {
-      if (savedBasicChannels != null) {
-        _restoreAuxChannels(savedBasicChannels);
-      }
-    }
+    super.visitFunctionDeclaration(node);
   }
 
   @override
@@ -516,32 +547,96 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
 
   @override
   void visitForStatement(ForStatement node) {
-    final before = _snapshotAuxChannels();
-    _pushScope();
-    try {
-      final parts = node.forLoopParts;
-      if (parts is ForEachPartsWithDeclaration) {
-        _declare(parts.loopVariable.name.lexeme);
+    _visitLoop(node, () {
+      _pushScope();
+      try {
+        final parts = node.forLoopParts;
+        if (parts is ForEachPartsWithDeclaration) {
+          _declare(parts.loopVariable.name.lexeme);
+        }
+        super.visitForStatement(node);
+      } finally {
+        _popScope();
       }
-      super.visitForStatement(node);
-    } finally {
-      _popScope();
-      _restoreUnchangedAuxChannels(before);
-    }
+    });
+  }
+
+  @override
+  void visitForElement(ForElement node) {
+    _visitLoop(node, () {
+      _pushScope();
+      try {
+        final parts = node.forLoopParts;
+        if (parts is ForEachPartsWithDeclaration) {
+          _declare(parts.loopVariable.name.lexeme);
+        }
+        super.visitForElement(node);
+      } finally {
+        _popScope();
+      }
+    });
   }
 
   @override
   void visitWhileStatement(WhileStatement node) {
-    final before = _snapshotAuxChannels();
-    super.visitWhileStatement(node);
-    _restoreUnchangedAuxChannels(before);
+    _visitLoop(node, () => super.visitWhileStatement(node));
   }
 
   @override
   void visitDoStatement(DoStatement node) {
-    final before = _snapshotAuxChannels();
-    super.visitDoStatement(node);
-    _restoreUnchangedAuxChannels(before);
+    _visitLoop(node, () => super.visitDoStatement(node));
+  }
+
+  /// 루프 하나를 방문한다. 본문 뒤쪽의 대입은 다음 반복의 앞쪽 사용에 닿으므로,
+  /// 루프 안에서 다시 대입되는 이름은 본문을 보기 전에 미상으로 내린다. 루프
+  /// 뒤에는 루프가 바꾸지 않은 값만 남긴다(본문이 한 번도 돌지 않을 수 있다).
+  void _visitLoop(AstNode loop, void Function() visitChildren) {
+    final assigned = _AssignedNames();
+    loop.accept(assigned);
+    for (final name in assigned.bare) {
+      _assignChannel(name, null);
+      _assignAuxChannel(name, null);
+    }
+    final before = _snapshotChannels();
+    visitChildren();
+    _restoreUnchangedChannels(before);
+  }
+
+  @override
+  void visitTryStatement(TryStatement node) {
+    // 예외는 본문 어느 지점에서든 날 수 있다 — catch·finally와 그 뒤에서는
+    // 본문이 바꾸지 않은 값만 믿는다.
+    final before = _snapshotChannels();
+    node.body.accept(this);
+    _restoreUnchangedChannels(before);
+    final afterBody = _snapshotChannels();
+    for (final clause in node.catchClauses) {
+      _restoreChannels(afterBody);
+      clause.accept(this);
+    }
+    _restoreChannels(afterBody);
+    node.finallyBlock?.accept(this);
+    _restoreUnchangedChannels(before);
+  }
+
+  @override
+  void visitAssignedVariablePattern(AssignedVariablePattern node) {
+    // 패턴 대입(`(ch, _) = …`)은 값을 모르는 다시 쓰기다.
+    final name = node.name.lexeme;
+    _assignChannel(name, null);
+    _assignAuxChannel(name, null);
+    _removeStringConstant(name);
+    super.visitAssignedVariablePattern(node);
+  }
+
+  @override
+  void visitForEachPartsWithIdentifier(ForEachPartsWithIdentifier node) {
+    // `for (ch in …)`은 반복마다 기존 변수를 다시 쓴다.
+    final name = node.identifier.name;
+    _assignChannel(name, null);
+    _assignAuxChannel(name, null);
+    _removeStringConstant(name);
+    super.visitForEachPartsWithIdentifier(node);
   }
 
   @override
@@ -553,42 +648,54 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
 
   @override
   void visitMethodDeclaration(MethodDeclaration node) {
-    _visitParameterScope(
+    _visitFunctionScope(
       node.parameters,
+      node.body,
       () => super.visitMethodDeclaration(node),
-      isolateAuxFields: true,
     );
   }
 
   @override
   void visitConstructorDeclaration(ConstructorDeclaration node) {
-    _visitParameterScope(
+    _visitFunctionScope(
       node.parameters,
+      node.body,
       () => super.visitConstructorDeclaration(node),
-      isolateAuxFields: true,
     );
   }
 
   @override
   void visitFunctionExpression(FunctionExpression node) {
-    _visitParameterScope(
+    _visitFunctionScope(
       node.parameters,
+      node.body,
       () => super.visitFunctionExpression(node),
-      isolateAuxChannels: true,
     );
   }
 
-  void _visitParameterScope(
+  /// 함수 본문 하나를 방문한다. 본문의 대입은 본문 안에서만 보이고, 밖의 필드·
+  /// 최상위·바깥 지역 변수 상태는 본문을 나올 때 되돌린다 — 그 함수가 언제
+  /// 불리는지 모르므로 본문의 대입을 뒤따르는 코드의 값으로 믿지 않는다. 안쪽
+  /// 함수가 다시 쓰는 바깥 변수는 [_channel]이 미상으로 돌려준다.
+  void _visitFunctionScope(
     FormalParameterList? parameters,
-    void Function() visitChildren, {
-    bool isolateAuxFields = false,
-    bool isolateAuxChannels = false,
-  }) {
-    final savedBasicFields = isolateAuxFields ? _snapshotAuxFields() : null;
-    final savedBasicChannels = isolateAuxChannels
-        ? _snapshotAuxChannels()
-        : null;
+    FunctionBody body,
+    void Function() visitChildren,
+  ) {
+    final saved = _snapshotChannels();
+    final outermost = _localBase == null;
+    final savedAssigned = _assignedInFunction;
+    final savedNested = _assignedInNested;
     _pushScope();
+    if (outermost) {
+      final assignments = _FunctionAssignments();
+      body.accept(assignments);
+      _localBase = _channelScopes.length - 1;
+      _assignedInFunction = assignments.anywhere;
+      _assignedInNested = assignments.nested;
+    } else {
+      _nestedBases.add(_channelScopes.length - 1);
+    }
     try {
       for (final parameter in parameters?.parameters ?? const []) {
         final name = parameter.name?.lexeme;
@@ -596,11 +703,15 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
       }
       visitChildren();
     } finally {
-      _popScope();
-      if (savedBasicFields != null) _restoreAuxFields(savedBasicFields);
-      if (savedBasicChannels != null) {
-        _restoreAuxChannels(savedBasicChannels);
+      if (outermost) {
+        _localBase = null;
+        _assignedInFunction = savedAssigned;
+        _assignedInNested = savedNested;
+      } else {
+        _nestedBases.removeLast();
       }
+      _popScope();
+      _restoreChannels(saved);
     }
   }
 
@@ -608,43 +719,41 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   void visitIfStatement(IfStatement node) {
     node.expression.accept(this);
     node.caseClause?.accept(this);
-    final condition = _snapshotAuxChannels();
-    _restoreAuxChannels(condition);
+    final condition = _snapshotChannels();
     node.thenStatement.accept(this);
-    final thenState = _snapshotAuxChannels();
-    _restoreAuxChannels(condition);
+    final thenState = _snapshotChannels();
+    _restoreChannels(condition);
     node.elseStatement?.accept(this);
-    final elseState = _snapshotAuxChannels();
-    _joinAuxChannels(thenState, elseState);
+    final elseState = _snapshotChannels();
+    _joinChannels(thenState, elseState);
   }
 
   @override
   void visitConditionalExpression(ConditionalExpression node) {
     node.condition.accept(this);
-    final condition = _snapshotAuxChannels();
-    _restoreAuxChannels(condition);
+    final condition = _snapshotChannels();
     node.thenExpression.accept(this);
-    final thenState = _snapshotAuxChannels();
-    _restoreAuxChannels(condition);
+    final thenState = _snapshotChannels();
+    _restoreChannels(condition);
     node.elseExpression.accept(this);
-    final elseState = _snapshotAuxChannels();
-    _joinAuxChannels(thenState, elseState);
+    final elseState = _snapshotChannels();
+    _joinChannels(thenState, elseState);
   }
 
   @override
   void visitSwitchStatement(SwitchStatement node) {
     node.expression.accept(this);
-    final condition = _snapshotAuxChannels();
-    final states = <List<Map<String, _BridgeName>>>[condition];
+    final condition = _snapshotChannels();
+    final states = [condition];
     for (final member in node.members) {
-      _restoreAuxChannels(condition);
+      _restoreChannels(condition);
       member.accept(this);
-      states.add(_snapshotAuxChannels());
+      states.add(_snapshotChannels());
     }
-    _restoreAuxChannels(states.first);
+    _restoreChannels(states.first);
     for (final state in states.skip(1)) {
-      final current = _snapshotAuxChannels();
-      _joinAuxChannels(current, state);
+      final current = _snapshotChannels();
+      _joinChannels(current, state);
     }
   }
 
@@ -652,8 +761,6 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   void visitVariableDeclaration(VariableDeclaration node) {
     _declare(node.name.lexeme);
     _recordStringConstant(node);
-    final channel = _channelCreatedBy(node.initializer);
-    if (channel != null) _channelScopes.last[node.name.lexeme] = channel;
     // mutable 필드는 _prescanFields의 재대입 게이트가 판정하므로 여기서는
     // final/const만 통과시킨다. 최상위 mutable 변수는 prescan과 같은 게이트를
     // 다시 적용한다 — live 방문이 게이트를 우회해 재등록하는 것을 막는다.
@@ -667,6 +774,8 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
         !node.isConst &&
         _assignedNames.bare.contains(node.name.lexeme);
     if ((!isField || node.isFinal || node.isConst) && !isReassignedTopLevel) {
+      final channel = _channelCreatedBy(node.initializer);
+      if (channel != null) _channelScopes.last[node.name.lexeme] = channel;
       final basicChannel = _auxChannelCreatedBy(node.initializer);
       if (basicChannel != null) {
         _auxChannelScopes.last[node.name.lexeme] = basicChannel;
@@ -696,13 +805,17 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
         _assignChannel(name, _channelCreatedBy(node.rightHandSide));
         _assignAuxChannel(name, _auxChannelCreatedBy(node.rightHandSide));
         _removeStringConstant(name);
-      } else if (_auxMode &&
-          left is PropertyAccess &&
-          left.target is ThisExpression) {
-        _assignAuxField(
+      } else if (left is PropertyAccess && left.target is ThisExpression) {
+        _assignField(
           left.propertyName.name,
-          _auxChannelCreatedBy(node.rightHandSide),
+          _channelCreatedBy(node.rightHandSide),
         );
+        if (_auxMode) {
+          _assignAuxField(
+            left.propertyName.name,
+            _auxChannelCreatedBy(node.rightHandSide),
+          );
+        }
       }
     }
     // import prefix를 통한 const 쓰기도 parse-only 입력에서는 관측될 수 있다.
@@ -1053,71 +1166,90 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
     }
   }
 
-  List<Map<String, _BridgeName>> _snapshotAuxFields() => [
-    for (final fields in _auxFieldScopes) Map.of(fields),
-  ];
-
-  void _restoreAuxFields(List<Map<String, _BridgeName>> saved) {
-    for (var index = 0; index < saved.length; index++) {
-      final fields = _auxFieldScopes[index];
-      fields
-        ..clear()
-        ..addAll(saved[index]);
+  void _assignField(String name, _BridgeName? channel) {
+    if (_fieldScopes.isEmpty) return;
+    final fields = _fieldScopes.last;
+    if (channel == null) {
+      fields.remove(name);
+    } else {
+      fields[name] = channel;
     }
   }
 
-  List<Map<String, _BridgeName>> _snapshotAuxChannels() => [
-    for (final channels in _auxChannelScopes) Map.of(channels),
-  ];
+  /// MethodChannel·보조 채널 스코프 전체의 사본이다. 두 스코프 목록은 같이
+  /// 쌓이고 빠지므로, 찍은 지점과 같은 깊이에서만 되돌리거나 합친다.
+  _ChannelState _snapshotChannels() => (
+    aux: [for (final channels in _auxChannelScopes) Map.of(channels)],
+    method: [for (final channels in _channelScopes) Map.of(channels)],
+  );
 
-  void _restoreAuxChannels(List<Map<String, _BridgeName>> saved) {
-    for (var index = 0; index < saved.length; index++) {
-      _auxChannelScopes[index]
-        ..clear()
-        ..addAll(saved[index]);
-    }
+  void _restoreChannels(_ChannelState saved) {
+    _replaceScopes(_auxChannelScopes, saved.aux);
+    _replaceScopes(_channelScopes, saved.method);
   }
 
-  void _restoreUnchangedAuxChannels(List<Map<String, _BridgeName>> before) {
-    for (var index = 0; index < before.length; index++) {
-      final previous = before[index];
-      final current = _auxChannelScopes[index];
-      final unchanged = <String, _BridgeName>{};
-      for (final entry in previous.entries) {
-        if (current[entry.key] == entry.value) {
-          unchanged[entry.key] = entry.value;
-        }
-      }
-      current
-        ..clear()
-        ..addAll(unchanged);
-    }
+  /// [before] 이후 값이 바뀌지 않은 이름만 남긴다.
+  void _restoreUnchangedChannels(_ChannelState before) {
+    _replaceScopes(_auxChannelScopes, [
+      for (var index = 0; index < before.aux.length; index++)
+        _agreed(before.aux[index], _auxChannelScopes[index]),
+    ]);
+    _replaceScopes(_channelScopes, [
+      for (var index = 0; index < before.method.length; index++)
+        _agreed(before.method[index], _channelScopes[index]),
+    ]);
   }
 
-  void _joinAuxChannels(
-    List<Map<String, _BridgeName>> thenState,
-    List<Map<String, _BridgeName>> elseState,
+  /// 두 경로의 값이 같은 이름만 남긴다.
+  void _joinChannels(_ChannelState thenState, _ChannelState elseState) {
+    _replaceScopes(_auxChannelScopes, [
+      for (var index = 0; index < thenState.aux.length; index++)
+        _agreed(thenState.aux[index], elseState.aux[index]),
+    ]);
+    _replaceScopes(_channelScopes, [
+      for (var index = 0; index < thenState.method.length; index++)
+        _agreed(thenState.method[index], elseState.method[index]),
+    ]);
+  }
+
+  static Map<String, _BridgeName> _agreed(
+    Map<String, _BridgeName> left,
+    Map<String, _BridgeName> right,
+  ) => {
+    for (final entry in left.entries)
+      if (right[entry.key] == entry.value) entry.key: entry.value,
+  };
+
+  /// 스코프 맵의 내용만 바꾼다 — 필드 스코프 목록이 같은 맵 객체를 가리킨다.
+  static void _replaceScopes(
+    List<Map<String, _BridgeName>> scopes,
+    List<Map<String, _BridgeName>> saved,
   ) {
-    for (var index = 0; index < thenState.length; index++) {
-      final thenChannels = thenState[index];
-      final elseChannels = elseState[index];
-      final joined = <String, _BridgeName>{};
-      for (final entry in thenChannels.entries) {
-        if (elseChannels[entry.key] == entry.value) {
-          joined[entry.key] = entry.value;
-        }
-      }
-      _auxChannelScopes[index]
+    for (var index = 0; index < saved.length; index++) {
+      final copy = Map.of(saved[index]);
+      scopes[index]
         ..clear()
-        ..addAll(joined);
+        ..addAll(copy);
     }
+  }
+
+  /// [index] 스코프에서 찾은 [name]의 값을 지금 위치에서 믿을 수 있는지다.
+  ///
+  /// 안쪽 함수가 다시 쓰는 이름은 그 함수가 언제 불리는지 몰라 어디서도 믿지
+  /// 않는다. 안쪽 함수 안에서 읽는 바깥 변수는 호출 시점의 값을 읽으므로, 바깥
+  /// 함수가 어디서든 다시 쓰는 이름이면 믿지 않는다.
+  bool _trusted(String name, int index) {
+    if (_localBase == null) return true;
+    if (_assignedInNested.contains(name)) return false;
+    final captured = _nestedBases.isNotEmpty && index < _nestedBases.last;
+    return !(captured && _assignedInFunction.contains(name));
   }
 
   _BridgeName? _channel({required String named}) {
     for (var index = _channelScopes.length - 1; index >= 0; index--) {
       if (index == 0 && _rootNameConflicts.contains(named)) return null;
       final value = _channelScopes[index][named];
-      if (value != null) return value;
+      if (value != null) return _trusted(named, index) ? value : null;
       if (_declaredNameScopes[index].contains(named)) return null;
     }
     return null;
@@ -1127,7 +1259,7 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
     for (var index = _auxChannelScopes.length - 1; index >= 0; index--) {
       if (index == 0 && _rootNameConflicts.contains(named)) return null;
       final value = _auxChannelScopes[index][named];
-      if (value != null) return value;
+      if (value != null) return _trusted(named, index) ? value : null;
       if (_declaredNameScopes[index].contains(named)) return null;
     }
     return null;
@@ -1166,19 +1298,32 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
 
 /// 클래스 본문 안에서 enclosing 선언의 필드를 묶는 대입·주입 위치를 모은다.
 /// bare `x =`, `this.x =`, 생성자 필드 초기자(`: x = …`), initializing
-/// formal(`this.x`)을 포함한다. 지역 변수에 가려진 bare 이름도 보수적으로
-/// 포함한다 — 미해석으로 떨어지는 방향이라 사실을 억제할 뿐 잘못된 사실을
-/// 만들지는 않는다.
+/// formal(`this.x`), 패턴 대입, `for (x in …)`을 포함한다. 지역 변수에 가려진
+/// bare 이름도 보수적으로 포함한다 — 미해석으로 떨어지는 방향이라 사실을 억제할
+/// 뿐 잘못된 사실을 만들지는 않는다.
 class _EnclosingAssignedNames extends RecursiveAstVisitor<void> {
   final Set<String> names = {};
+
+  /// 이름별로 쓰인 값이다. 값을 모르는 쓰기(복합 대입·주입·패턴)는 null이다.
+  final Map<String, List<AstNode?>> writes = {};
+
+  /// 본문 안에서 지역 변수·매개변수로도 선언된 이름이다 — bare 대입이 필드가
+  /// 아니라 그 지역 변수를 쓸 수 있다.
+  final Set<String> shadowed = {};
+
+  void _write(String name, AstNode? value) {
+    names.add(name);
+    (writes[name] ??= []).add(value);
+  }
 
   @override
   void visitAssignmentExpression(AssignmentExpression node) {
     final left = node.leftHandSide;
+    final value = node.operator.lexeme == '=' ? node.rightHandSide : null;
     if (left is SimpleIdentifier) {
-      names.add(left.name);
+      _write(left.name, value);
     } else if (left is PropertyAccess && _bindsEnclosing(left, node)) {
-      names.add(left.propertyName.name);
+      _write(left.propertyName.name, value);
     }
     super.visitAssignmentExpression(node);
   }
@@ -1195,14 +1340,112 @@ class _EnclosingAssignedNames extends RecursiveAstVisitor<void> {
 
   @override
   void visitConstructorFieldInitializer(ConstructorFieldInitializer node) {
-    names.add(node.fieldName.name);
+    _write(node.fieldName.name, node.expression);
     super.visitConstructorFieldInitializer(node);
   }
 
   @override
   void visitFieldFormalParameter(FieldFormalParameter node) {
-    names.add(node.name.lexeme);
+    _write(node.name.lexeme, null);
     super.visitFieldFormalParameter(node);
+  }
+
+  @override
+  void visitAssignedVariablePattern(AssignedVariablePattern node) {
+    _write(node.name.lexeme, null);
+    super.visitAssignedVariablePattern(node);
+  }
+
+  @override
+  void visitForEachPartsWithIdentifier(ForEachPartsWithIdentifier node) {
+    _write(node.identifier.name, null);
+    super.visitForEachPartsWithIdentifier(node);
+  }
+
+  @override
+  void visitVariableDeclaration(VariableDeclaration node) {
+    final list = node.parent;
+    if (list is VariableDeclarationList && list.parent is! FieldDeclaration) {
+      shadowed.add(node.name.lexeme);
+    }
+    super.visitVariableDeclaration(node);
+  }
+
+  @override
+  void visitDeclaredIdentifier(DeclaredIdentifier node) {
+    shadowed.add(node.name.lexeme);
+    super.visitDeclaredIdentifier(node);
+  }
+
+  @override
+  void visitDeclaredVariablePattern(DeclaredVariablePattern node) {
+    shadowed.add(node.name.lexeme);
+    super.visitDeclaredVariablePattern(node);
+  }
+
+  @override
+  void visitFormalParameterList(FormalParameterList node) {
+    for (final parameter in node.parameters) {
+      final name = parameter.name?.lexeme;
+      if (name != null) shadowed.add(name);
+    }
+    super.visitFormalParameterList(node);
+  }
+
+  @override
+  void visitCatchClause(CatchClause node) {
+    final exception = node.exceptionParameter?.name.lexeme;
+    final stackTrace = node.stackTraceParameter?.name.lexeme;
+    if (exception != null) shadowed.add(exception);
+    if (stackTrace != null) shadowed.add(stackTrace);
+    super.visitCatchClause(node);
+  }
+}
+
+/// 함수 본문 하나에서 bare 이름으로 다시 대입되는 변수를 모은다. 안쪽 함수
+/// (클로저·지역 함수) 본문의 대입은 따로도 모은다.
+class _FunctionAssignments extends RecursiveAstVisitor<void> {
+  /// 본문 어디서든 다시 대입되는 이름이다.
+  final Set<String> anywhere = {};
+
+  /// 안쪽 함수 본문에서 다시 대입되는 이름이다.
+  final Set<String> nested = {};
+
+  var _depth = 0;
+
+  void _write(String name) {
+    anywhere.add(name);
+    if (_depth > 0) nested.add(name);
+  }
+
+  @override
+  void visitFunctionExpression(FunctionExpression node) {
+    _depth++;
+    super.visitFunctionExpression(node);
+    _depth--;
+  }
+
+  @override
+  void visitAssignmentExpression(AssignmentExpression node) {
+    final left = node.leftHandSide;
+    if (left is SimpleIdentifier) {
+      _write(left.name);
+    } else if (left is PropertyAccess && left.target is ThisExpression) {
+      _write(left.propertyName.name);
+    }
+    super.visitAssignmentExpression(node);
+  }
+
+  @override
+  void visitAssignedVariablePattern(AssignedVariablePattern node) {
+    _write(node.name.lexeme);
+    super.visitAssignedVariablePattern(node);
+  }
+
+  @override
+  void visitForEachPartsWithIdentifier(ForEachPartsWithIdentifier node) {
+    _write(node.identifier.name);
+    super.visitForEachPartsWithIdentifier(node);
   }
 }
 
@@ -1211,7 +1454,8 @@ class _EnclosingAssignedNames extends RecursiveAstVisitor<void> {
 /// 쓰일 수 있으므로 둘을 구분해 수집한다.
 class _AssignedNames extends RecursiveAstVisitor<void> {
   /// bare `x =` 대입 이름 — 최상위 변수 게이트에 쓴다. enclosing 필드나 지역
-  /// 변수를 묶는 대입도 보수적으로 포함한다.
+  /// 변수를 묶는 대입도 보수적으로 포함한다. 패턴 대입과 `for (x in …)`도 같은
+  /// 변수를 다시 쓴다.
   final Set<String> bare = {};
 
   /// `obj.x =`·`..x =`·`a.b =`처럼 `this`가 아닌 receiver를 가진 멤버 대입
@@ -1235,6 +1479,18 @@ class _AssignedNames extends RecursiveAstVisitor<void> {
       fields.add(left.identifier.name);
     }
     super.visitAssignmentExpression(node);
+  }
+
+  @override
+  void visitAssignedVariablePattern(AssignedVariablePattern node) {
+    bare.add(node.name.lexeme);
+    super.visitAssignedVariablePattern(node);
+  }
+
+  @override
+  void visitForEachPartsWithIdentifier(ForEachPartsWithIdentifier node) {
+    bare.add(node.identifier.name);
+    super.visitForEachPartsWithIdentifier(node);
   }
 }
 
@@ -1276,12 +1532,19 @@ Map<String, _BridgeName> _topLevelChannels(
   Map<String, _BridgeName> strings,
   Map<String, Set<String?>> flutterPrefixes,
   Set<String> declaredNames,
+  _AssignedNames assignedNames,
   String? Function(String) constantLookup,
 ) {
   final channels = <String, _BridgeName>{};
   for (final declaration
       in unit.declarations.whereType<TopLevelVariableDeclaration>()) {
     for (final variable in declaration.variables.variables) {
+      // 다시 대입되는 mutable 최상위 변수는 호출 순서에 따라 값이 달라진다.
+      if (!variable.isFinal &&
+          !variable.isConst &&
+          assignedNames.bare.contains(variable.name.lexeme)) {
+        continue;
+      }
       final initializer = variable.initializer;
       final ArgumentList? arguments;
       if (initializer is MethodInvocation &&
@@ -1659,6 +1922,12 @@ void _rejectControlCharacters(String value) {
 }
 
 typedef _BridgeName = ({String value, bool dynamic, String? channelPrefix});
+
+/// 한 지점의 채널 변수 상태다(보조 채널과 MethodChannel 스코프의 사본).
+typedef _ChannelState = ({
+  List<Map<String, _BridgeName>> aux,
+  List<Map<String, _BridgeName>> method,
+});
 
 /// persistence(`schema`) 사실도 bridge 사실과 같은 귀속 규칙을 쓰도록 공개한
 /// 진입점이다 — 두 생산 표면의 `symbol.qualifiedName` 의미가 갈라지지 않게 한다.

@@ -454,6 +454,15 @@ finding으로 보고한다. 구조적 일치일 뿐 의미적 동등성은 검�
 보존하고, `channelPrefix`는 AST가 증명한 decoded 비어 있지 않은 문자열 interpolation
 선행 literal일 때만 후보 근거로 낸다. prefix는 완전한 runtime 주소·instance identity의
 증명이 아니며, 이 경로는 0.9.0에 새로 추가되었다.
+채널 변수의 값은 호출 지점까지의 모든 경로에서 같을 때만 믿는다(MethodChannel과 보조
+채널 공통). `if`/`else`·`?:`·`switch`의 가지가 다른 값을 쓰면, 루프 본문이 그 변수를
+다시 쓰면, `try` 본문이 쓴 뒤 catch 뒤에서 읽으면, 패턴 대입(`(ch, _) = …`)이나
+`for (ch in …)`이 쓰면 그 수신자는 `unresolved-receiver-invocations`다. 클로저·지역 함수가
+다시 쓰는 바깥 변수, 다시 대입되는 변수를 클로저 안에서 읽는 호출도 같다(그 함수가 언제
+불리는지 모른다). 다시 대입되는 mutable 최상위 변수·필드는 초기값을 믿지 않고, 메서드
+안의 `this.ch = …`는 그 메서드 안에서만 값이다. 초기식 없는 필드는 선언 안의 쓰기가
+채널 생성식 하나뿐일 때(`late final ch;` + 생성자의 대입, 생성자 초기자) 그 값으로 읽는다.
+구문 스캔이라 다른 파일에서 그 필드를 쓰거나 하위 타입이 재정의하는 경우는 보지 못한다.
 `bridges --events`는 같은 opt-in 형태로 EventChannel `receiveBroadcastStream`
 호출만 bridge-facts v2(`transport: event-channel`, `kind: stream-listen`)로 낸다.
 정적으로 식별한 호출을 반환 스트림의 소비 여부와 무관하게 `stream-listen`으로
