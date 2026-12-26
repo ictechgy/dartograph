@@ -119,13 +119,17 @@ void main() {
       skip: Platform.isWindows ? 'POSIX permission bits' : false,
     );
 
-    test('a new target gets the default permissions of a created file', () {
-      final reference = File('${temporary.path}/reference')..createSync();
-      final target = File('${temporary.path}/fresh');
+    test(
+      'a new target gets the default permissions of a newly created file',
+      () {
+        final reference = File('${temporary.path}/reference')..createSync();
+        final target = File('${temporary.path}/fresh');
 
-      AtomicWrite.stringSync(target, 'payload');
+        AtomicWrite.stringSync(target, 'payload');
 
-      expect(modeOf(target.path), modeOf(reference.path));
-    }, skip: Platform.isWindows ? 'POSIX permission bits' : false);
+        expect(modeOf(target.path), modeOf(reference.path));
+      },
+      skip: Platform.isWindows ? 'POSIX permission bits' : false,
+    );
   });
 }
