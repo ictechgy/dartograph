@@ -160,10 +160,7 @@ final class _RuntimeFactVisitor extends RecursiveAstVisitor<void> {
   @override
   void visitIndexExpression(IndexExpression node) {
     final target = node.target;
-    if (target is PrefixedIdentifier &&
-        target.identifier.name == 'environment' &&
-        target.prefix.name == 'Platform' &&
-        _matchesLibrary(target.prefix.element, 'dart:io')) {
+    if (target != null && _isEnvironmentMap(target)) {
       final index = node.index;
       if (index is SimpleStringLiteral) {
         _report(
@@ -191,23 +188,58 @@ final class _RuntimeFactVisitor extends RecursiveAstVisitor<void> {
   /// 인덱스 없이 환경 맵 전체를 읽는 경우다. 개별 키를 정적으로 알 수 없다.
   @override
   void visitPrefixedIdentifier(PrefixedIdentifier node) {
-    if (node.identifier.name == 'environment' &&
-        node.prefix.name == 'Platform' &&
-        _matchesLibrary(node.prefix.element, 'dart:io') &&
-        node.parent is! IndexExpression) {
-      _report(
-        node,
-        kind: RuntimeFactKind.env,
-        channel: RuntimeFactChannel.processEnvironment,
-        name: runtimeComputedName,
-        detail: 'Platform.environment (whole map)',
-        literal: false,
-        unverifiableReason:
-            'whole-environment-map: every key is read through the map, so no '
-            'individual variable can be checked',
-      );
-    }
+    _maybeWholeEnvironment(node);
     super.visitPrefixedIdentifier(node);
+  }
+
+  /// `import 'dart:io' as io`의 `io.Platform.environment`는 속성 접근 노드다.
+  @override
+  void visitPropertyAccess(PropertyAccess node) {
+    _maybeWholeEnvironment(node);
+    super.visitPropertyAccess(node);
+  }
+
+  void _maybeWholeEnvironment(Expression node) {
+    if (!_isEnvironmentMap(node) || node.parent is IndexExpression) return;
+    _report(
+      node,
+      kind: RuntimeFactKind.env,
+      channel: RuntimeFactChannel.processEnvironment,
+      name: runtimeComputedName,
+      detail: 'Platform.environment (whole map)',
+      literal: false,
+      unverifiableReason:
+          'whole-environment-map: every key is read through the map, so no '
+          'individual variable can be checked',
+    );
+  }
+
+  /// [node]가 dart:io `Platform.environment`인지다(import 접두사 포함).
+  bool _isEnvironmentMap(Expression node) {
+    final SimpleIdentifier? owner;
+    if (node is PrefixedIdentifier && node.identifier.name == 'environment') {
+      owner = node.prefix;
+    } else if (node is PropertyAccess &&
+        node.propertyName.name == 'environment') {
+      owner = _typeName(node.target);
+    } else {
+      return false;
+    }
+    return owner != null &&
+        owner.name == 'Platform' &&
+        _matchesLibrary(owner.element, 'dart:io');
+  }
+
+  /// 정적 멤버 호출의 수신 타입 이름이다. `Process`와 import 접두사가 붙은
+  /// `io.Process`를 같은 타입으로 읽는다 — 접두사 하나로 사실이 통째로 사라지지
+  /// 않게 한다.
+  SimpleIdentifier? _typeName(Expression? target) {
+    if (target is SimpleIdentifier) return target;
+    if (target is PrefixedIdentifier &&
+        target.prefix.element is PrefixElement) {
+      return target.identifier;
+    }
+    return null;
   }
 
   @override
@@ -290,8 +322,8 @@ final class _RuntimeFactVisitor extends RecursiveAstVisitor<void> {
   /// [node]가 `Uri.parse(...)` 호출인지 확인한다.
   bool _isUriParse(MethodInvocation node) {
     if (node.methodName.name != 'parse') return false;
-    final target = node.target;
-    return target is SimpleIdentifier &&
+    final target = _typeName(node.target);
+    return target != null &&
         target.name == 'Uri' &&
         _matchesLibrary(target.element, 'dart:core');
   }
@@ -394,8 +426,8 @@ final class _RuntimeFactVisitor extends RecursiveAstVisitor<void> {
         node.methodName.name != 'start') {
       return;
     }
-    final target = node.target;
-    if (target is! SimpleIdentifier || target.name != 'Process') return;
+    final target = _typeName(node.target);
+    if (target == null || target.name != 'Process') return;
     if (!_matchesLibrary(target.element, 'dart:io')) return;
     final arguments = node.argumentList.arguments;
     final executable = arguments.isEmpty ? null : arguments.first;
@@ -421,8 +453,8 @@ final class _RuntimeFactVisitor extends RecursiveAstVisitor<void> {
   }
 
   void _maybeIsolateSpawn(MethodInvocation node) {
-    final target = node.target;
-    if (target is! SimpleIdentifier || target.name != 'Isolate') return;
+    final target = _typeName(node.target);
+    if (target == null || target.name != 'Isolate') return;
     if (!_matchesLibrary(target.element, 'dart:isolate')) return;
     final method = node.methodName.name;
     final arguments = node.argumentList.arguments;
@@ -468,8 +500,8 @@ final class _RuntimeFactVisitor extends RecursiveAstVisitor<void> {
 
   void _maybeFunctionApply(MethodInvocation node) {
     if (node.methodName.name != 'apply') return;
-    final target = node.target;
-    if (target is! SimpleIdentifier || target.name != 'Function') return;
+    final target = _typeName(node.target);
+    if (target == null || target.name != 'Function') return;
     if (!_matchesLibrary(target.element, 'dart:core')) return;
     final arguments = node.argumentList.arguments;
     final callee = arguments.isEmpty ? null : arguments.first;
@@ -491,8 +523,8 @@ final class _RuntimeFactVisitor extends RecursiveAstVisitor<void> {
   /// [visitInstanceCreationExpression]이 같은 헬퍼로 보낸다).
   void _maybeDynamicLibraryOpen(MethodInvocation node) {
     if (node.methodName.name != 'open') return;
-    final target = node.target;
-    if (target is! SimpleIdentifier || target.name != 'DynamicLibrary') return;
+    final target = _typeName(node.target);
+    if (target == null || target.name != 'DynamicLibrary') return;
     if (!_matchesLibrary(target.element, 'dart:ffi')) return;
     _dynamicLibraryFact(node, node.argumentList.arguments);
   }
@@ -533,8 +565,8 @@ final class _RuntimeFactVisitor extends RecursiveAstVisitor<void> {
 
   void _maybeUriParse(MethodInvocation node) {
     if (node.methodName.name != 'parse') return;
-    final target = node.target;
-    if (target is! SimpleIdentifier || target.name != 'Uri') return;
+    final target = _typeName(node.target);
+    if (target == null || target.name != 'Uri') return;
     if (!_matchesLibrary(target.element, 'dart:core')) return;
     final arguments = node.argumentList.arguments;
     if (arguments.isEmpty) return;
