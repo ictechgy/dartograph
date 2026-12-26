@@ -242,6 +242,211 @@ void main() {
       skip: Platform.isWindows ? 'the fixture plants POSIX sh scripts' : false,
     );
 
+    test('ignores repository-selecting GIT_* variables of the parent', () {
+      final environment = analysisGitEnvironment({
+        'PATH': '/usr/bin',
+        'HOME': '/home/me',
+        'GIT_DIR': '/elsewhere/.git',
+        'GIT_WORK_TREE': '/elsewhere',
+        'GIT_INDEX_FILE': '/elsewhere/.git/index',
+        'GIT_CONFIG_PARAMETERS': "'core.fsmonitor=evil'",
+        'GIT_EXTERNAL_DIFF': 'evil',
+        'git_ssh_command': 'evil',
+        'GITHUB_TOKEN': 'kept: not a git variable',
+      });
+
+      expect(environment, {
+        'PATH': '/usr/bin',
+        'HOME': '/home/me',
+        'GITHUB_TOKEN': 'kept: not a git variable',
+        'GIT_NO_LAZY_FETCH': '1',
+        'GIT_ALLOW_PROTOCOL': '',
+        'GIT_TERMINAL_PROMPT': '0',
+        'GIT_OPTIONAL_LOCKS': '0',
+        'LC_ALL': 'C',
+      });
+    });
+
+    test(
+      'the child git sees the isolated environment and a closed stdin',
+      () async {
+        // 가짜 git이 자기 환경과 stdin을 그대로 돌려준다. 부모 테스트 프로세스의
+        // 환경에는 PATH가 있으므로 상속 여부와 고정 값을 함께 본다.
+        final probe = File(p.join(workspace.path, 'probe-git'))
+          ..writeAsStringSync(
+            '#!/bin/sh\n'
+            'cat\n'
+            'printf "%s|%s|%s|%s|%s|%s" "\${GIT_DIR-unset}" '
+            '"\${GIT_ALLOW_PROTOCOL-unset}" "\$GIT_TERMINAL_PROMPT" '
+            '"\$GIT_OPTIONAL_LOCKS" "\$GIT_NO_LAZY_FETCH" "\$LC_ALL"\n',
+          );
+        Process.runSync('chmod', ['+x', probe.path]);
+
+        final result = await AnalysisGit.run(workspace.path, const [
+          'status',
+        ], executable: probe.path);
+
+        expect(result.exitCode, 0);
+        expect(utf8.decode(result.stdout), 'unset||0|0|1|C');
+      },
+      skip: Platform.isWindows ? 'the fixture plants POSIX sh scripts' : false,
+    );
+
+    test(
+      'stops a git that does not finish and reports the time limit',
+      () async {
+        final marker = File(p.join(workspace.path, 'survived'));
+        final slow = File(p.join(workspace.path, 'slow-git'))
+          ..writeAsStringSync(
+            '#!/bin/sh\n'
+            'sleep 30\n'
+            'echo late > "${marker.path}"\n',
+          );
+        Process.runSync('chmod', ['+x', slow.path]);
+        final watch = Stopwatch()..start();
+
+        await expectLater(
+          AnalysisGit.run(
+            workspace.path,
+            const ['status'],
+            executable: slow.path,
+            limits: const AnalysisGitLimits(
+              timeout: Duration(milliseconds: 300),
+              terminationGrace: Duration(seconds: 2),
+            ),
+          ),
+          _refused(AnalysisGitRefusal.timedOut),
+        );
+
+        // 30초를 기다리지 않고, 자식도 살아남아 뒤늦게 쓰지 않는다.
+        expect(watch.elapsed, lessThan(const Duration(seconds: 15)));
+        expect(marker.existsSync(), isFalse);
+      },
+      skip: Platform.isWindows ? 'the fixture plants POSIX sh scripts' : false,
+    );
+
+    test(
+      'kills a git that ignores the termination signal',
+      () async {
+        final stubborn = File(p.join(workspace.path, 'stubborn-git'))
+          ..writeAsStringSync(
+            '#!/bin/sh\n'
+            "trap '' TERM\n"
+            'while :; do sleep 1; done\n',
+          );
+        Process.runSync('chmod', ['+x', stubborn.path]);
+        final watch = Stopwatch()..start();
+
+        await expectLater(
+          AnalysisGit.run(
+            workspace.path,
+            const ['status'],
+            executable: stubborn.path,
+            limits: const AnalysisGitLimits(
+              timeout: Duration(milliseconds: 300),
+              terminationGrace: Duration(milliseconds: 500),
+            ),
+          ),
+          _refused(AnalysisGitRefusal.timedOut),
+        );
+        expect(watch.elapsed, lessThan(const Duration(seconds: 15)));
+      },
+      skip: Platform.isWindows ? 'the fixture plants POSIX sh scripts' : false,
+    );
+
+    test(
+      'refuses output over the limit instead of returning a truncated list',
+      () async {
+        final loud = File(p.join(workspace.path, 'loud-git'))
+          ..writeAsStringSync(
+            '#!/bin/sh\n'
+            'while :; do printf "%01024d" 0; done\n',
+          );
+        Process.runSync('chmod', ['+x', loud.path]);
+
+        await expectLater(
+          AnalysisGit.run(
+            workspace.path,
+            const ['status'],
+            executable: loud.path,
+            limits: const AnalysisGitLimits(stdoutLimit: 64 * 1024),
+          ),
+          _refused(AnalysisGitRefusal.outputLimitExceeded),
+        );
+      },
+      skip: Platform.isWindows ? 'the fixture plants POSIX sh scripts' : false,
+    );
+
+    test(
+      'a foreign GIT_DIR of the parent cannot be observed by the query',
+      () async {
+        // 실제 git으로 확인한다: 자식 환경에 GIT_DIR가 남아 있으면 -C보다 먼저
+        // 적용돼 다른 저장소의 HEAD가 나온다. 환경 구성은 순수 함수라, 부모에
+        // GIT_DIR가 있던 것처럼 만든 환경으로 같은 git을 직접 띄워 대조한다.
+        final repository = await createHostileRepository(
+          workspace,
+          HostileGitSetting.committedAttributes,
+        );
+        final foreign = Directory(p.join(workspace.path, 'foreign'))
+          ..createSync();
+        Future<String> git(
+          List<String> arguments,
+          Map<String, String> environment,
+        ) async {
+          final result = await Process.run(
+            'git',
+            arguments,
+            environment: environment,
+            includeParentEnvironment: false,
+          );
+          return '${result.stdout}'.trim();
+        }
+
+        final parent = {
+          ...Platform.environment,
+          'GIT_CONFIG_GLOBAL': '/dev/null',
+          'GIT_CONFIG_NOSYSTEM': '1',
+        };
+        await git(['init', '-q', foreign.path], parent);
+        await git([
+          '-C',
+          foreign.path,
+          '-c',
+          'user.name=t',
+          '-c',
+          'user.email=t@example.invalid',
+          'commit',
+          '-q',
+          '--allow-empty',
+          '-m',
+          'foreign',
+        ], parent);
+        final foreignHead = await git([
+          '-C',
+          foreign.path,
+          'rev-parse',
+          'HEAD',
+        ], parent);
+        final hooked = {...parent, 'GIT_DIR': p.join(foreign.path, '.git')};
+
+        // 대조군: 걸러 내지 않으면 다른 저장소가 읽힌다.
+        expect(
+          await git(['-C', repository.root, 'rev-parse', 'HEAD'], hooked),
+          foreignHead,
+        );
+        expect(
+          await git([
+            '-C',
+            repository.root,
+            'rev-parse',
+            'HEAD',
+          ], analysisGitEnvironment(hooked)),
+          repository.head,
+        );
+      },
+      skip: Platform.isWindows ? 'the fixture plants POSIX sh scripts' : false,
+    );
+
     test(
       'runs nothing for a driver name that cannot be overridden',
       () async {

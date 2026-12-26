@@ -617,21 +617,45 @@ Map<String, String> _ledgerInputs(List<String> arguments) {
   return inputs;
 }
 
-/// 관측한 Git HEAD SHA다. 계산하지 못하면 null이다(추정값을 넣지 않는다).
+/// [packageRoot]에서 관측한 Git HEAD SHA다. 계산하지 못하면 null이다(추정값을
+/// 넣지 않는다).
 ///
-/// [AnalysisGit]을 지나 cwd 저장소 설정의 명령을 실행하지 않는다. 설정을 읽지
-/// 못하거나, 끌 수 없는 filter 드라이버 이름이 있거나, promisor 원격의 fetch를
-/// 끌 수 없는 git이어도 null이다.
-Future<String?> _observeCommit() async {
+/// 분석 대상 패키지 루트에서 읽는다 — 호출자의 cwd에서 읽으면 다른 디렉터리에서
+/// 실행한 기록에 엉뚱한 저장소의 HEAD가 남는다. [AnalysisGit]을 지나 그 저장소
+/// 설정의 명령을 실행하지 않는다. 설정을 읽지 못하거나, 끌 수 없는 filter 드라이버
+/// 이름이 있거나, promisor 원격의 fetch를 끌 수 없는 git이거나, git이 5초 안에
+/// 끝나지 않아도(자식은 종료시킨다) null이다.
+Future<String?> _observeCommit(String? packageRoot) async {
+  if (packageRoot == null) return null;
   try {
-    final result = await AnalysisGit.run(Directory.current.path, const [
-      'rev-parse',
-      'HEAD',
-    ]).timeout(const Duration(seconds: 5));
+    final result = await AnalysisGit.run(
+      packageRoot,
+      const ['rev-parse', 'HEAD'],
+      limits: const AnalysisGitLimits(
+        timeout: Duration(seconds: 5),
+        stdoutLimit: 4096,
+      ),
+    );
     if (result.exitCode != 0) return null;
     final value = latin1.decode(result.stdout).trim();
     return RegExp(r'^[0-9a-f]{7,64}$').hasMatch(value) ? value : null;
   } on Object {
+    return null;
+  }
+}
+
+/// 원장 commit을 읽을 패키지 루트다. 정할 수 없으면 null이다.
+///
+/// 패키지 루트는 명령의 마지막 위치 인자다. 그 자리가 실제 디렉터리가 아니면
+/// (루트 없는 명령, 사용법 오류) commit을 추정하지 않는다. `compare`는 루트가
+/// 둘이라 어느 한쪽의 HEAD를 실행의 commit으로 적지 않는다.
+String? _ledgerPackageRoot(List<String> arguments) {
+  if (arguments.length < 2 || arguments.first == 'compare') return null;
+  final candidate = arguments.last;
+  if (candidate.startsWith('-')) return null;
+  try {
+    return Directory(candidate).existsSync() ? candidate : null;
+  } on FileSystemException {
     return null;
   }
 }
@@ -651,7 +675,7 @@ Future<void> _recordRun(
     toolVersion: toolVersion,
     command: command,
     exitCode: exitCode,
-    commit: await _observeCommit(),
+    commit: await _observeCommit(_ledgerPackageRoot(arguments)),
     inputs: _ledgerInputs(arguments.skip(1).toList()),
     failedItems: List<String>.unmodifiable(failedItems),
   );
@@ -1816,7 +1840,8 @@ Future<int> _runQuery(
     final suppressedIds = <String>{};
     if (baselinePath != null) {
       final baseline = await _readBaseline(File(baselinePath));
-      final findings = session.deadDeclarations;
+      // dead와 같은 finding 집합(선언 + 파일)에서 억제 여부를 정한다.
+      final findings = [...session.deadDeclarations, ...session.deadFiles];
       final remaining = baseline
           .filter(findings)
           .findings
@@ -2103,6 +2128,13 @@ Future<int> _installClaudeSetup(
       force: force,
     );
 
+    // 어느 파일도 쓰기 전에 확인해 부분 설치를 피한다.
+    _refuseLinkedConfigs({
+      settings: mergedSettings,
+      mcpConfig: mergedMcp,
+      guide: mergedGuide,
+    }, force: force);
+
     await Directory(script.parent.path).create(recursive: true);
     AtomicWrite.stringSync(script, agentHookScript);
     if (!Platform.isWindows) {
@@ -2131,6 +2163,8 @@ Future<int> _installClaudeSetup(
       output.writeln('Added the dartograph block to ${guide.path}.');
     }
     return ExitStatus.success.code;
+  } on _LinkedConfigException catch (refused) {
+    return _reportLinkedConfig(error, refused);
   } on FormatException catch (exception) {
     error.writeln('Setup failed: ${exception.message}');
     return ExitStatus.failure.code;
@@ -2168,10 +2202,13 @@ Future<int> _installMcpJsonSetup(
       output.writeln('${file.path} already registers dartograph mcp.');
       return ExitStatus.success.code;
     }
+    _refuseLinkedConfigs({file: merged}, force: force);
     await file.parent.create(recursive: true);
     AtomicWrite.stringSync(file, merged);
     output.writeln('Registered the MCP server in ${file.path}.');
     return ExitStatus.success.code;
+  } on _LinkedConfigException catch (refused) {
+    return _reportLinkedConfig(error, refused);
   } on FormatException catch (exception) {
     error.writeln('Setup failed: ${exception.message}');
     return ExitStatus.failure.code;
@@ -2197,10 +2234,13 @@ Future<int> _installOpenCodeSetup(
       output.writeln('${file.path} already registers dartograph mcp.');
       return ExitStatus.success.code;
     }
+    _refuseLinkedConfigs({file: merged}, force: force);
     await file.parent.create(recursive: true);
     AtomicWrite.stringSync(file, merged);
     output.writeln('Registered the MCP server in ${file.path}.');
     return ExitStatus.success.code;
+  } on _LinkedConfigException catch (refused) {
+    return _reportLinkedConfig(error, refused);
   } on FormatException catch (exception) {
     error.writeln('Setup failed: ${exception.message}');
     return ExitStatus.failure.code;
@@ -2226,10 +2266,13 @@ Future<int> _installCodexSetup(
       output.writeln('${file.path} already registers dartograph mcp.');
       return ExitStatus.success.code;
     }
+    _refuseLinkedConfigs({file: merged}, force: force);
     await file.parent.create(recursive: true);
     AtomicWrite.stringSync(file, merged);
     output.writeln('Registered the MCP server in ${file.path}.');
     return ExitStatus.success.code;
+  } on _LinkedConfigException catch (refused) {
+    return _reportLinkedConfig(error, refused);
   } on FormatException catch (exception) {
     error.writeln('Setup failed: ${exception.message}');
     return ExitStatus.failure.code;
@@ -2250,24 +2293,13 @@ Future<int> _uninstallClaudeSetup(
   final mcpConfig = File(p.join(root, '.mcp.json'));
   try {
     var removed = false;
-    if (await settings.exists()) {
-      final remaining = removeClaudeSettingsHook(await settings.readAsString());
-      if (remaining != null) {
-        AtomicWrite.stringSync(settings, remaining);
-        output.writeln('Removed the dartograph hook from ${settings.path}.');
-        removed = true;
-      }
-    }
-    if (await mcpConfig.exists()) {
-      final remaining = removeMcpServerEntry(await mcpConfig.readAsString());
-      if (remaining != null) {
-        AtomicWrite.stringSync(mcpConfig, remaining);
-        output.writeln(
-          'Removed the dartograph MCP server from ${mcpConfig.path}.',
-        );
-        removed = true;
-      }
-    }
+    // 어느 파일도 쓰기 전에 제거 결과를 모두 계산하고 링크 대상을 거부한다.
+    final remainingSettings = await settings.exists()
+        ? removeClaudeSettingsHook(await settings.readAsString())
+        : null;
+    final remainingMcp = await mcpConfig.exists()
+        ? removeMcpServerEntry(await mcpConfig.readAsString())
+        : null;
     // 설치가 고른 파일과 무관하게 양쪽 후보를 검사한다 — 블록이 어느 쪽에
     // 들어갔어도 되돌린다. 설치와 같은 규칙으로 어느 파일도 쓰기 전에 두
     // 파일의 제거 결과를 모두 계산해 부분 uninstall을 피한다.
@@ -2285,6 +2317,28 @@ Future<int> _uninstallClaudeSetup(
       if (remaining != null) {
         guideWrites[guide] = (original: original, remaining: remaining);
       }
+    }
+    _refuseLinkedConfigs(
+      {
+        settings: remainingSettings,
+        mcpConfig: remainingMcp,
+        for (final entry in guideWrites.entries)
+          entry.key: entry.value.remaining,
+      },
+      force: false,
+      replaceable: false,
+    );
+    if (remainingSettings != null) {
+      AtomicWrite.stringSync(settings, remainingSettings);
+      output.writeln('Removed the dartograph hook from ${settings.path}.');
+      removed = true;
+    }
+    if (remainingMcp != null) {
+      AtomicWrite.stringSync(mcpConfig, remainingMcp);
+      output.writeln(
+        'Removed the dartograph MCP server from ${mcpConfig.path}.',
+      );
+      removed = true;
     }
     for (final entry in guideWrites.entries) {
       final guide = entry.key;
@@ -2314,6 +2368,8 @@ Future<int> _uninstallClaudeSetup(
       output.writeln('Nothing to uninstall for Claude Code in $root.');
     }
     return ExitStatus.success.code;
+  } on _LinkedConfigException catch (refused) {
+    return _reportLinkedConfig(error, refused);
   } on FormatException catch (exception) {
     error.writeln('Setup failed: ${exception.message}');
     return ExitStatus.failure.code;
@@ -2339,9 +2395,12 @@ Future<int> _uninstallMcpJsonSetup(
       output.writeln('${file.path} does not register dartograph mcp.');
       return ExitStatus.success.code;
     }
+    _refuseLinkedConfigs({file: remaining}, force: false, replaceable: false);
     AtomicWrite.stringSync(file, remaining);
     output.writeln('Removed the dartograph MCP server from ${file.path}.');
     return ExitStatus.success.code;
+  } on _LinkedConfigException catch (refused) {
+    return _reportLinkedConfig(error, refused);
   } on FormatException catch (exception) {
     error.writeln('Setup failed: ${exception.message}');
     return ExitStatus.failure.code;
@@ -2367,9 +2426,12 @@ Future<int> _uninstallOpenCodeSetup(
       output.writeln('${file.path} does not register dartograph mcp.');
       return ExitStatus.success.code;
     }
+    _refuseLinkedConfigs({file: remaining}, force: false, replaceable: false);
     AtomicWrite.stringSync(file, remaining);
     output.writeln('Removed the dartograph MCP server from ${file.path}.');
     return ExitStatus.success.code;
+  } on _LinkedConfigException catch (refused) {
+    return _reportLinkedConfig(error, refused);
   } on FormatException catch (exception) {
     error.writeln('Setup failed: ${exception.message}');
     return ExitStatus.failure.code;
@@ -2392,6 +2454,7 @@ Future<int> _uninstallCodexSetup(StringSink output, StringSink error) async {
       output.writeln('${file.path} does not register dartograph mcp.');
       return ExitStatus.success.code;
     }
+    _refuseLinkedConfigs({file: remaining}, force: false, replaceable: false);
     if (remaining.trim().isEmpty) {
       await file.delete();
       output.writeln(
@@ -2402,10 +2465,54 @@ Future<int> _uninstallCodexSetup(StringSink output, StringSink error) async {
       output.writeln('Removed the dartograph MCP server from ${file.path}.');
     }
     return ExitStatus.success.code;
+  } on _LinkedConfigException catch (refused) {
+    return _reportLinkedConfig(error, refused);
   } on FileSystemException {
     error.writeln('Setup failed: check the destination permissions.');
     return ExitStatus.failure.code;
   }
+}
+
+/// 병합 대상 설정 파일이 심볼릭 링크라 교체를 거부했다.
+final class _LinkedConfigException implements Exception {
+  const _LinkedConfigException(this.path, {required this.replaceable});
+
+  /// 링크인 설정 파일의 경로다(사용자가 준 루트 아래이거나 Codex 설정 경로다).
+  final String path;
+
+  /// `--force`로 링크를 교체할 수 있는 실행(`--install`)인지다.
+  final bool replaceable;
+}
+
+/// 쓸 내용이 있는 [writes]의 대상 가운데 심볼릭 링크가 있으면 거부한다.
+///
+/// 원자적 교체는 링크를 따라가지 않고 링크 자체를 일반 파일로 바꾼다. dotfiles
+/// 저장소로 링크해 둔 `.mcp.json`·`config.toml`이면 원본은 그대로 남고 둘이
+/// 조용히 갈라진다. `--install --force`만 그 교체를 한다. `--uninstall`에는
+/// `--force`가 없어 [replaceable]을 false로 준다.
+void _refuseLinkedConfigs(
+  Map<File, String?> writes, {
+  required bool force,
+  bool replaceable = true,
+}) {
+  if (force) return;
+  for (final entry in writes.entries) {
+    if (entry.value == null) continue;
+    final type = FileSystemEntity.typeSync(entry.key.path, followLinks: false);
+    if (type == FileSystemEntityType.link) {
+      throw _LinkedConfigException(entry.key.path, replaceable: replaceable);
+    }
+  }
+}
+
+int _reportLinkedConfig(StringSink error, _LinkedConfigException refused) {
+  error.writeln(
+    'Setup failed: ${refused.path} is a symbolic link. Replacing it would '
+    'leave the file it points to unchanged. Edit the link target instead'
+    '${refused.replaceable ? ', or pass --force to replace the link with a '
+              'regular file' : ''}.',
+  );
+  return ExitStatus.usage.code;
 }
 
 Future<int> _runInit(
@@ -4013,6 +4120,14 @@ int _reportChangedFilesFailure(
           'promisor remote (a partial clone), and git older than 2.45 cannot '
           'be told not to fetch missing objects from it, which runs commands '
           "from the remote's settings. Use git 2.45 or newer.",
+    ChangedFilesException(
+      refusal: AnalysisGitRefusal.timedOut ||
+          AnalysisGitRefusal.outputLimitExceeded,
+    ) =>
+      'Changed files could not be computed: git did not finish within the '
+          'time or output limit, so dartograph stopped it. Check that the '
+          'repository (index lock, included configuration files, file system) '
+          'responds, then retry.',
     ChangedFilesException(partialClone: true) =>
       'Changed files could not be computed. In a partial clone, dartograph '
           'does not let git fetch missing objects from the promisor remote; '

@@ -1216,4 +1216,139 @@ void main() {
     expect(removeOpenCodeEntry(merged), contains('"theme"'));
     expect(removeOpenCodeEntry('{"theme": "dark"}'), isNull);
   });
+
+  String modeOf(String path) =>
+      (FileStat.statSync(path).mode & 0x1ff).toRadixString(8);
+
+  test(
+    'setup --install and --uninstall keep 0600 on merged config files',
+    () async {
+      final temporary = await Directory.systemTemp.createTemp(
+        'dartograph-setup-',
+      );
+      addTearDown(() => temporary.delete(recursive: true));
+      // 다른 MCP 서버의 토큰이 든 설정을 사용자가 0600으로 좁혀 둔 상태다.
+      final mcp = File('${temporary.path}/.mcp.json')
+        ..writeAsStringSync(
+          '{"mcpServers": {"other": {"command": "x", '
+          '"env": {"TOKEN": "secret"}}}}',
+        );
+      final cursor = File('${temporary.path}/.cursor/mcp.json')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('{"mcpServers": {}}');
+      Process.runSync('chmod', ['600', mcp.path, cursor.path]);
+
+      expect(
+        await runDartograph(
+          ['setup', '--install', temporary.path],
+          output: StringBuffer(),
+          error: StringBuffer(),
+        ),
+        ExitStatus.success.code,
+      );
+      expect(
+        await runDartograph(
+          ['setup', '--target', 'cursor', '--install', temporary.path],
+          output: StringBuffer(),
+          error: StringBuffer(),
+        ),
+        ExitStatus.success.code,
+      );
+      expect(mcp.readAsStringSync(), contains('dartograph'));
+      expect(modeOf(mcp.path), '600');
+      expect(modeOf(cursor.path), '600');
+
+      expect(
+        await runDartograph(
+          ['setup', '--uninstall', temporary.path],
+          output: StringBuffer(),
+          error: StringBuffer(),
+        ),
+        ExitStatus.success.code,
+      );
+      expect(mcp.readAsStringSync(), isNot(contains('dartograph')));
+      expect(modeOf(mcp.path), '600');
+    },
+    skip: Platform.isWindows ? 'POSIX permission bits' : false,
+  );
+
+  test(
+    'setup refuses a symlinked config unless --force replaces the link',
+    () async {
+      final temporary = await Directory.systemTemp.createTemp(
+        'dartograph-setup-',
+      );
+      addTearDown(() => temporary.delete(recursive: true));
+      final project = Directory('${temporary.path}/project')..createSync();
+      // dotfiles 저장소의 원본을 가리키는 링크다.
+      const original = '{"mcpServers": {"other": {"command": "x"}}}';
+      final dotfiles = File('${temporary.path}/dotfiles/mcp.json')
+        ..createSync(recursive: true)
+        ..writeAsStringSync(original);
+      final link = Link('${project.path}/.mcp.json')..createSync(dotfiles.path);
+
+      final error = StringBuffer();
+      final refused = await runDartograph(
+        ['setup', '--install', project.path],
+        output: StringBuffer(),
+        error: error,
+      );
+
+      expect(refused, ExitStatus.usage.code);
+      expect(error.toString(), contains('is a symbolic link'));
+      expect(error.toString(), contains('--force'));
+      // 링크도 원본도 그대로이고, 다른 파일도 쓰이지 않았다(부분 설치 없음).
+      expect(FileSystemEntity.isLinkSync(link.path), isTrue);
+      expect(dotfiles.readAsStringSync(), original);
+      expect(Directory('${project.path}/.claude').existsSync(), isFalse);
+      expect(File('${project.path}/CLAUDE.md').existsSync(), isFalse);
+
+      final forced = await runDartograph(
+        ['setup', '--install', project.path, '--force'],
+        output: StringBuffer(),
+        error: StringBuffer(),
+      );
+      expect(forced, ExitStatus.success.code);
+      expect(FileSystemEntity.isLinkSync(link.path), isFalse);
+      expect(File(link.path).readAsStringSync(), contains('dartograph'));
+      expect(dotfiles.readAsStringSync(), original);
+    },
+    skip: Platform.isWindows ? 'symbolic links need privileges' : false,
+  );
+
+  test(
+    'setup --uninstall leaves a symlinked config and its target untouched',
+    () async {
+      final temporary = await Directory.systemTemp.createTemp(
+        'dartograph-setup-',
+      );
+      addTearDown(() => temporary.delete(recursive: true));
+      final project = Directory('${temporary.path}/project')..createSync();
+      final dotfiles = File('${temporary.path}/dotfiles/mcp.json')
+        ..createSync(recursive: true)
+        ..writeAsStringSync(mergeMcpConfig(null, force: false)!);
+      final original = dotfiles.readAsStringSync();
+      for (final (target, path) in [
+        ('cursor', '${project.path}/.cursor/mcp.json'),
+        ('claude', '${project.path}/.mcp.json'),
+      ]) {
+        File(path).parent.createSync(recursive: true);
+        Link(path).createSync(dotfiles.path);
+
+        final error = StringBuffer();
+        final status = await runDartograph(
+          ['setup', '--target', target, '--uninstall', project.path],
+          output: StringBuffer(),
+          error: error,
+        );
+
+        expect(status, ExitStatus.usage.code, reason: target);
+        expect(error.toString(), contains('is a symbolic link'));
+        expect(error.toString(), isNot(contains('--force')));
+        expect(FileSystemEntity.isLinkSync(path), isTrue);
+        expect(dotfiles.readAsStringSync(), original);
+      }
+    },
+    skip: Platform.isWindows ? 'symbolic links need privileges' : false,
+  );
 }

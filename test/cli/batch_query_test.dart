@@ -65,6 +65,66 @@ void main() {
       );
     },
   );
+  test('query --baseline suppresses a dead file like dead does', () async {
+    final directory = await Directory.systemTemp.createTemp('query-file.');
+    addTearDown(() => directory.delete(recursive: true));
+    // 도달 불가능한 파일과 그 안의 선언. dead는 둘 다 finding으로 낸다.
+    const library = 'package:demo/src/orphan.dart';
+    final graph = CodeGraph()
+      ..addNode(
+        GraphNode(
+          id: library,
+          sourceUri: 'project:lib/src/orphan.dart',
+          isLibrary: true,
+        ),
+      )
+      ..addNode(
+        GraphNode(
+          id: '$library::unused',
+          sourceUri: 'project:lib/src/orphan.dart',
+        ),
+      );
+    final indexed = AnalyzerGraphResult(graph: graph, limitations: const []);
+    final baseline = '${directory.path}/baseline.json';
+    expect(
+      await runDartograph(
+        ['baseline', '--write', baseline, '.'],
+        output: StringBuffer(),
+        indexPackage: (_) async => indexed,
+      ),
+      0,
+    );
+
+    Future<Map<String, Object?>> reachabilityOf(
+      String requested, [
+      List<String> extra = const [],
+    ]) async {
+      final output = StringBuffer();
+      expect(
+        await runDartograph(
+          ['query', requested, ...extra, '.'],
+          output: output,
+          indexPackage: (_) async => indexed,
+        ),
+        0,
+      );
+      final document = jsonDecode(output.toString()) as Map<String, Object?>;
+      return (document['result'] as Map<String, Object?>)['reachability']
+          as Map<String, Object?>;
+    }
+
+    final file = await reachabilityOf(library, ['--baseline', baseline]);
+    expect(file['state'], 'unreachable');
+    expect(file['suppressedByBaseline'], isTrue);
+    final declaration = await reachabilityOf('$library::unused', [
+      '--baseline',
+      baseline,
+    ]);
+    expect(declaration['suppressedByBaseline'], isTrue);
+    // baseline 없이는 같은 파일이 억제되지 않은 것으로 보고된다.
+    expect((await reachabilityOf(library))['suppressedByBaseline'], isFalse);
+  });
+
   test(
     'batch preserves request order and indexes once including misses',
     () async {

@@ -84,11 +84,42 @@ void main() {
         {...HostileGitSetting.values}
           ..remove(HostileGitSetting.dottedDriverName),
       );
+      // 원장 commit은 분석 대상 패키지 루트의 HEAD다. 인덱싱 없이 usage(64)로
+      // 끝나는 실행으로 본다.
+      final run = await _run([
+        'runtime',
+        '--record',
+        ledgerDirectory,
+        '--format=json',
+        repository.root,
+      ]);
+
+      expect(run.status, 64, reason: run.error);
+      final entry =
+          jsonDecode(
+                File(
+                  p.join(ledgerDirectory, 'ledger.jsonl'),
+                ).readAsStringSync(),
+              )
+              as Map<String, Object?>;
+      expect(entry['commit'], repository.head);
+      expect(repository.commandRan, isFalse);
+    },
+    skip: Platform.isWindows ? 'the fixture plants POSIX sh scripts' : false,
+  );
+
+  test(
+    '--record reads the commit of the package root, not of the cwd',
+    () async {
+      final repository = await createHostileRepository(
+        Directory(p.join(workspace.path, 'elsewhere'))..createSync(),
+        HostileGitSetting.committedAttributes,
+      );
+      // 패키지 루트(root)는 git 저장소가 아니고 cwd만 저장소다. cwd의 HEAD를
+      // 이 실행의 commit으로 적으면 `history --commit`이 엉뚱한 실행을 고른다.
       final previous = Directory.current;
       final ({int status, String output, String error}) run;
       try {
-        // 원장 commit은 cwd의 HEAD다. cwd는 프로세스 전역이라 다른 테스트 파일과
-        // 경합하므로 인덱싱 없이 usage(64)로 끝나는 실행 한 번만 감싼다.
         Directory.current = repository.root;
         run = await _run([
           'runtime',
@@ -109,8 +140,7 @@ void main() {
                 ).readAsStringSync(),
               )
               as Map<String, Object?>;
-      expect(entry['commit'], repository.head);
-      expect(repository.commandRan, isFalse);
+      expect(entry['commit'], isNull);
     },
     skip: Platform.isWindows ? 'the fixture plants POSIX sh scripts' : false,
   );

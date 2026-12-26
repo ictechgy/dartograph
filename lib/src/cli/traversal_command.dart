@@ -316,6 +316,8 @@ String? unverifiedRevisionNote(AnalysisGitRefusal refusal) => switch (refusal) {
   AnalysisGitRefusal.unneutralizableFilterDriver =>
     _unneutralizableRevisionNote,
   AnalysisGitRefusal.unavoidableLazyFetch => _lazyFetchRevisionNote,
+  AnalysisGitRefusal.timedOut ||
+  AnalysisGitRefusal.outputLimitExceeded => _boundedGitRevisionNote,
 };
 
 /// 깨끗한 작업 트리의 HEAD다. 서브모듈(index의 gitlink)이 있으면 싣지 않는다.
@@ -364,6 +366,12 @@ const _unneutralizableRevisionNote =
     "name contains '=' or is not valid UTF-8, which git cannot be told to "
     'skip, so dartograph did not inspect the work tree; pass --revision to '
     'record the analyzed revision';
+
+/// git이 제한 시간이나 출력 상한을 넘어 종료시킨 이유다.
+const _boundedGitRevisionNote =
+    'revision-unverified: git did not finish within the time or output limit, '
+    'so dartograph stopped it and did not verify the work tree; pass '
+    '--revision to record the analyzed revision';
 
 /// promisor 원격의 fetch를 끌 수 없는 git이라 git을 실행하지 않은 이유다.
 const _lazyFetchRevisionNote =
