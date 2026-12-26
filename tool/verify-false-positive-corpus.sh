@@ -35,8 +35,13 @@ printf '%s' "$finding_ids" | grep -qF 'WriteOnly.[]'
 printf '%s' "$finding_ids" | grep -qF 'IdleCallable.call'
 # 어떤 패턴에서도 읽지 않는 필드는 계속 보고돼야 한다.
 printf '%s' "$finding_ids" | grep -qF 'Reading.neverMatched'
+# 계약에 없는 멤버와 계약과 묶이지 않은 동명 메서드, 쓰지 않는 관계 연산자는
+# 계속 보고돼야 한다.
+printf '%s' "$finding_ids" | grep -qF 'BaseImpl.strayHelper'
+printf '%s' "$finding_ids" | grep -qF 'LooseSender.send'
+printf '%s' "$finding_ids" | grep -qF 'Version.<'
 # 보존 항목에도 연산자 ID(`+`·`unary-`·`-`)가 메타문자를 포함하므로 -F로 통일한다.
-for preserved in keptForTesting nativeEntry CorpusPlugin CorpusPluginLinux CorpusWebPlugin devBootstrap routeFactory User MixedFeature Labelled Decoration copyUser TelemetryLevel 'Vector.+' 'Vector.unary-' 'Meters.-' 'WriteOnly.[]=' keptByIgnoreComment 'Validator.call' 'Formatter.call' 'Reading.celsius' 'Reading.station' 'Reading.isFreezing' 'Envelope.payload'; do
+for preserved in keptForTesting nativeEntry CorpusPlugin CorpusPluginLinux CorpusWebPlugin devBootstrap routeFactory User MixedFeature Labelled Decoration copyUser TelemetryLevel 'Vector.+' 'Vector.unary-' 'Meters.-' 'WriteOnly.[]=' keptByIgnoreComment 'Validator.call' 'Formatter.call' 'Reading.celsius' 'Reading.station' 'Reading.isFreezing' 'Envelope.payload' 'BaseImpl.perform' 'BaseImpl.level' 'IntSender.send' 'Version.>' 'Version.number'; do
   if printf '%s' "$finding_ids" | grep -qF "$preserved"; then
     echo "preserved declaration reported: $preserved" >&2
     exit 1

@@ -6,7 +6,27 @@ import '../core/config_source.dart';
 
 /// 인덱스 순회가 건너뛰는 디렉터리 이름이다 — analyzer 그래프와 구문 bridge
 /// 스캐너가 같은 목록을 쓴다. 한쪽만 바뀌면 두 표면의 스캔 범위가 어긋난다.
+///
+/// `build`는 빌드 산출물 자리일 때만 건너뛴다([buildOutputDirectoryName]).
 const indexExcludedDirectories = {'.dart_tool', '.git', 'build'};
+
+/// 빌드 산출물 디렉터리의 이름이다.
+///
+/// 순회([indexProjectFiles])는 이 이름의 디렉터리를 표준 소스 디렉터리
+/// ([standardSourceDirectories]) **밖**에서만 건너뛴다. 패키지 루트의 `build/`는
+/// 산출물이지만 `lib/build/`·`lib/src/build/`는 analyzer가 분석하는 소스다. 깊이와
+/// 무관하게 건너뛰면 그 파일이 그래프에는 있고 캐시 키·두 시점 비교·`bridges`
+/// 열거에는 없어, 고쳐도 낡은 결과가 한계 없이 재사용된다.
+const buildOutputDirectoryName = 'build';
+
+/// 그래프가 분석 단위를 고르는 패키지 표준 소스 디렉터리다.
+const standardSourceDirectories = {
+  'bin',
+  'example',
+  'integration_test',
+  'lib',
+  'test',
+};
 
 /// [root]에서 조상으로 올라가며 가장 가까운 `.dart_tool/package_config.json`을
 /// 돌려준다 — pub 워크스페이스 멤버는 자체 설정을 두지 않고 workspace 루트의
@@ -173,6 +193,11 @@ String skippedLinkedDirectoriesLimitation(int count) =>
 /// [NonRegularFileException]으로 순회를 멈춘다(fail-closed).
 /// analyzer와 구문 스캐너는 그런 대상을 EOF 없이 읽거나(메모리 소진) FIFO에서
 /// 영구 대기한다. 끊어진 링크는 지금처럼 조용히 건너뛴다.
+///
+/// [insideSourceDirectory]는 [directory]가 이미 표준 소스 디렉터리 안인지다
+/// (의존 패키지의 `lib/`처럼 이름으로 알 수 없는 시작점). 기본은 [directory]의
+/// 이름으로 정한다. 소스 디렉터리 안에서는 `build`도 연다
+/// ([buildOutputDirectoryName]).
 Iterable<File> indexProjectFiles(
   Directory directory, {
   bool skipHiddenDirectories = false,
@@ -180,6 +205,7 @@ Iterable<File> indexProjectFiles(
   String displayBase = '',
   Set<String>? linkEscapes,
   LinkedDirectoryVisits? linkedDirectories,
+  bool? insideSourceDirectory,
 }) sync* {
   final walk = _ProjectFileWalk(
     linkedDirectories ?? LinkedDirectoryVisits(),
@@ -188,6 +214,10 @@ Iterable<File> indexProjectFiles(
     displayBase: displayBase,
     linkEscapes: linkEscapes,
   );
+  if (insideSourceDirectory ??
+      standardSourceDirectories.contains(p.basename(directory.path))) {
+    walk._sourceDepth = 1;
+  }
   yield* walk.filesIn(
     directory.path,
     directory.resolveSymbolicLinksSync(),
@@ -215,6 +245,10 @@ final class _ProjectFileWalk {
   /// 지금 경로에서 연 조상 디렉터리들의 정규 경로다.
   final _ancestors = <String>{};
 
+  /// 지금 경로에서 연 조상 중 표준 소스 디렉터리의 수다. 0보다 크면 소스
+  /// 디렉터리 안이라 `build`도 연다.
+  var _sourceDepth = 0;
+
   /// [directory](정규 경로 [canonical]) 아래 파일이다. 링크 자체의 경로로 재귀해
   /// analyzer가 사용하는 경로와 같은 모양을 유지한다. [throughLink]는
   /// [LinkedDirectoryVisits.admits]의 같은 이름이다.
@@ -240,7 +274,7 @@ final class _ProjectFileWalk {
     }
     for (final entity in entities) {
       if (entity is Directory) {
-        if (_isSkippedDirectory(entity.path, skipHiddenDirectories)) continue;
+        if (_skips(entity.path)) continue;
         // 링크가 아닌 하위 디렉터리의 정규 경로는 부모의 정규 경로 아래 같은 이름이다.
         yield* _open(
           entity.path,
@@ -262,7 +296,7 @@ final class _ProjectFileWalk {
       _recordLinkEscape(link, boundary, displayBase, linkEscapes);
       yield File(link.path);
     } else if (type == FileSystemEntityType.directory) {
-      if (_isSkippedDirectory(link.path, skipHiddenDirectories)) return;
+      if (_skips(link.path)) return;
       final target = _resolvedLinkTarget(link);
       if (target == null) return;
       final boundary = this.boundary;
@@ -289,9 +323,20 @@ final class _ProjectFileWalk {
     )) {
       return;
     }
+    final source = standardSourceDirectories.contains(p.basename(path));
     _ancestors.add(canonical);
+    if (source) _sourceDepth++;
     yield* filesIn(path, canonical, throughLink: throughLink);
+    if (source) _sourceDepth--;
     _ancestors.remove(canonical);
+  }
+
+  /// [path] 디렉터리를 건너뛸지다.
+  bool _skips(String path) {
+    final name = p.basename(path);
+    if (name == buildOutputDirectoryName) return _sourceDepth == 0;
+    return indexExcludedDirectories.contains(name) ||
+        (skipHiddenDirectories && name.startsWith('.'));
   }
 }
 
@@ -313,12 +358,6 @@ void _recordLinkEscape(
 /// 항상 boundary 안에서 발견되므로 절대 경로가 출력에 새지 않는다.
 String _displayPath(String linkPath, String boundary, String displayBase) =>
     '$displayBase${p.posix.joinAll(p.relative(linkPath, from: boundary).split(p.separator))}';
-
-bool _isSkippedDirectory(String path, bool skipHiddenDirectories) {
-  final name = p.basename(path);
-  return indexExcludedDirectories.contains(name) ||
-      (skipHiddenDirectories && name.startsWith('.'));
-}
 
 /// 디렉터리 링크의 실제 경로를 돌려주고, 해석에 실패하면 null을 돌려준다.
 ///
