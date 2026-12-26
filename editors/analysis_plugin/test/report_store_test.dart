@@ -634,6 +634,43 @@ printf '{"findings":[{"kind":"declaration","source":"project:lib/a.dart","line":
       expect(late.existsSync(), isFalse);
     });
 
+    test('백그라운드 첫 적재는 바로 돌아오고 끝난 뒤 보고를 서빙한다', () async {
+      // Windows의 첫 적재 방식이다 — 동기 실행을 끊을 감시가 없다.
+      final root = _createPackage(base, 'pkg');
+      final runs = File('${base.path}/runs');
+      ReportCache.debugExecutable = await _writeScript(
+        base,
+        'echo "\$1" >> "${runs.path}"\n'
+        'printf \'{"findings":[]}\'\n',
+      );
+      ReportCache.debugBackgroundFirstLoad = true;
+
+      // 첫 호출은 CLI를 기다리지 않는다. 적재 중의 호출은 다시 띄우지 않는다.
+      expect(ReportCache.reportFor(root.path), isNull);
+      expect(ReportCache.reportFor(root.path), isNull);
+      await ReportCache.debugWaitForRefreshes();
+
+      expect(ReportCache.reportFor(root.path), isNotNull);
+      expect(runs.readAsLinesSync()..sort(), ['dead', 'dup']);
+    });
+
+    test('끝나지 않는 CLI는 백그라운드 첫 적재도 제한 시간에서 끊는다', () async {
+      final root = _createPackage(base, 'pkg');
+      ReportCache.debugExecutable = await _writeScript(base, 'sleep 30\n');
+      ReportCache.debugRunTimeout = const Duration(milliseconds: 500);
+      ReportCache.debugBackgroundFirstLoad = true;
+      final watch = Stopwatch()..start();
+
+      expect(ReportCache.reportFor(root.path), isNull);
+      // 분석 isolate는 CLI를 기다리지 않는다.
+      expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
+      await ReportCache.debugWaitForRefreshes();
+
+      expect(watch.elapsed, lessThan(const Duration(seconds: 20)));
+      // 두 명령이 모두 끊겨 보고 부재(실패)로 남는다.
+      expect(ReportCache.reportFor(root.path), isNull);
+    });
+
     test('끝나지 않는 CLI는 백그라운드 갱신도 제한 시간에서 끊는다', () async {
       final root = _createPackage(base, 'pkg');
       final mode = File('${base.path}/mode')..writeAsStringSync('fast');

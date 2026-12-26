@@ -176,9 +176,25 @@ abstract final class ReportCache {
   /// 진단을 낸다(플러그인 isolate만 막힌다). dead와 dup은 차례로 실행한다 —
   /// Dart에는 자식 프로세스 둘을 동기로 함께 기다리는 공개 API가 없다.
   /// 이후는 갱신 간격이 지나면 백그라운드 갱신을 시작하고 이전 보고를 돌려준다.
+  ///
+  /// Windows에는 동기 실행을 제한 시간에서 끊을 방법이 없어 첫 적재도
+  /// 백그라운드로 한다 — 첫 호출은 보고 없이(null) 돌아오고, 적재가 끝난 뒤의
+  /// 분석 패스부터 진단이 나온다.
   static GraphReport? reportFor(String root) {
     final entry = _entries[root];
     if (entry == null) {
+      if (_loadsFirstReportInBackground) {
+        final placeholder = _CacheEntry(
+          report: null,
+          isComplete: false,
+          signal: null,
+          checkedAt: _now(),
+          refreshInterval: _minimumRefreshInterval,
+        );
+        _entries[root] = placeholder;
+        _scheduleRefresh(root, placeholder);
+        return null;
+      }
       final loaded = _loadSync(root);
       // 실패도 짧게 캐시한다 — CLI가 계속 죽어 있을 때 파일마다 동기 실행이
       // 플러그인 isolate를 반복해서 막지 않기 위해서다.
@@ -198,7 +214,16 @@ abstract final class ReportCache {
     debugExecutable = null;
     debugNow = null;
     debugRunTimeout = null;
+    debugBackgroundFirstLoad = null;
   }
+
+  /// 테스트가 Windows의 첫 적재 방식(백그라운드)을 다른 플랫폼에서 고른다.
+  static bool? debugBackgroundFirstLoad;
+
+  /// 첫 적재를 백그라운드로 하는지다. 동기 실행의 제한 시간 감시는 `/bin/sh`가
+  /// 있는 POSIX에만 있다.
+  static bool get _loadsFirstReportInBackground =>
+      debugBackgroundFirstLoad ?? Platform.isWindows;
 
   /// 테스트가 실행 파일을 지정한다 — Platform.environment는 수정할 수 없어
   /// 환경 변수 경로를 테스트에서 검증할 수 없다.
@@ -396,57 +421,41 @@ abstract final class ReportCache {
       ? null
       : {'PATH': cliSearchPath(Platform.environment['PATH'])};
 
-  /// 첫 적재의 동기 실행이다.
+  /// 첫 적재의 동기 실행이다(POSIX만 쓴다).
   ///
-  /// Dart에는 동기 실행을 제한 시간으로 끊는 API가 없다. POSIX에서는 `/bin/sh`가
+  /// Dart에는 동기 실행을 제한 시간으로 끊는 API가 없다. 그래서 `/bin/sh`가
   /// CLI를 띄우고 제한 시간 뒤 TERM, 2초 뒤 KILL을 보내는 감시를 함께 돌린다 —
   /// CLI가 멈춰도 플러그인 isolate가 무기한 막히지 않는다. CLI의 stdout은 파이프가
   /// 아니라 플러그인만 읽는 임시 파일로 받는다. 끊긴 CLI의 자손(pub wrapper가 띄운
   /// `dart` 등)이 파이프를 쥐고 있으면 동기 실행이 그 EOF를 기다리기 때문이다.
   /// 그 자손까지 끝내지는 못한다(sh에는 프로세스 그룹을 만드는 이식성 있는 방법이
-  /// 없다). Windows에는 이 감시가 없어 첫 적재의 제한 시간이 없다(백그라운드
-  /// 갱신에는 있다).
+  /// 없다). Windows에는 이 감시가 없어 첫 적재를 동기로 하지 않는다 —
+  /// [reportFor]가 제한 시간이 있는 백그라운드 적재([_run])로 보낸다.
   static Map<String, Object?>? _runSync(String command, String root) {
     final executable = _resolvedExecutable();
     if (executable == null) return null;
     final arguments = _arguments(command, root);
     Directory? scratch;
     try {
-      final String text;
-      final int exitCode;
-      if (Platform.isWindows) {
-        final result = Process.runSync(
+      // 사용자만 읽는 새 디렉터리(0700) 안에 둔다.
+      scratch = Directory.systemTemp.createTempSync('dartograph_plugin_');
+      final output = File('${scratch.path}/stdout');
+      final result = Process.runSync(
+        '/bin/sh',
+        [
+          '-c',
+          _watchdogScript,
+          'dartograph-watchdog',
+          '${_effectiveRunTimeout.inSeconds}',
+          output.path,
           executable,
-          arguments,
-          workingDirectory: root,
-          stdoutEncoding: utf8,
-        );
-        exitCode = result.exitCode;
-        text = result.stdout as String;
-      } else {
-        // 사용자만 읽는 새 디렉터리(0700) 안에 둔다.
-        scratch = Directory.systemTemp.createTempSync('dartograph_plugin_');
-        final output = File('${scratch.path}/stdout');
-        final result = Process.runSync(
-          '/bin/sh',
-          [
-            '-c',
-            _watchdogScript,
-            'dartograph-watchdog',
-            '${_effectiveRunTimeout.inSeconds}',
-            output.path,
-            executable,
-            ...arguments,
-          ],
-          workingDirectory: root,
-          environment: _childEnvironment(),
-        );
-        exitCode = result.exitCode;
-        if (exitCode != 0 && exitCode != 1) return null;
-        text = output.readAsStringSync();
-      }
-      if (exitCode != 0 && exitCode != 1) return null;
-      final decoded = jsonDecode(text);
+          ...arguments,
+        ],
+        workingDirectory: root,
+        environment: _childEnvironment(),
+      );
+      if (result.exitCode != 0 && result.exitCode != 1) return null;
+      final decoded = jsonDecode(output.readAsStringSync());
       return decoded is Map ? decoded.cast<String, Object?>() : null;
     } on ProcessException {
       return null;
