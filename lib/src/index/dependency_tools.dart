@@ -5,7 +5,11 @@ import 'package:path/path.dart' as p;
 import 'package:yaml/yaml.dart';
 
 import '../core/config_source.dart';
+import 'analysis_options_includes.dart';
 import 'project_files.dart';
+
+/// package config를 읽는 상한이다(색인의 package config 상한과 같다).
+const _packageConfigSizeLimit = 16 * 1024 * 1024;
 
 /// 선언 패키지가 `package:` import 없이도 사용되는 도구 계약을 제공하는지 본다.
 ///
@@ -37,8 +41,18 @@ import 'project_files.dart';
   final packageRoots = <String, String>{};
   if (configFile != null) {
     try {
-      final document = (jsonDecode(configFile.readAsStringSync()) as Map)
-          .cast<String, Object?>();
+      // 정규 파일만, 상한까지만 읽는다 — 장치·FIFO나 과도한 파일이 감사를
+      // 멈추지 않고 아래 `package-config-unreadable` 한계가 된다.
+      final document =
+          (jsonDecode(
+                    readBoundedFileSync(
+                      configFile,
+                      _packageConfigSizeLimit,
+                      tooLargeMessage: 'package config exceeds the size limit',
+                    ),
+                  )
+                  as Map)
+              .cast<String, Object?>();
       final configUri = configFile.uri;
       for (final entry in document['packages']! as List<Object?>) {
         final map = (entry! as Map).cast<String, Object?>();
@@ -117,26 +131,68 @@ bool _shipsFlutterAssets(YamlMap pubspec) {
   return nonEmptyList(flutter['fonts']) || nonEmptyList(flutter['assets']);
 }
 
-/// analysis_options.yaml이 선언한 `package:` include와 analyzer plugin 이름이다.
+/// [root] 패키지에 적용되는 analysis options가 선언한 `package:` include와
+/// analyzer plugin 이름이다.
+///
+/// analyzer가 고르는 옵션 파일에서 출발한다 — 패키지에 자기 파일이 없으면 가장
+/// 가까운 조상의 `analysis_options.yaml`이다(pub workspace 멤버가 루트 옵션을
+/// 물려받는 표준 배치). 거기서 상대 경로·`file:` `include:`를 끝까지 따라가며
+/// 만나는 모든 파일의 선언을 모은다. 패키지 루트의 파일 하나만 보면 루트 옵션이나
+/// 공유 옵션 파일로만 쓰는 lint 패키지가 `unused-dev-dependency`로 보고된다.
+/// `package:` include는 그 패키지를 쓴다는 선언일 뿐이라 안으로 따라가지 않는다 —
+/// 따라가면 lint 세트가 다시 include하는 패키지까지 직접 쓴 것으로 센다.
 Set<String> _analysisOptionPackages(String root) {
-  final file = File(p.join(root, 'analysis_options.yaml'));
-  if (!file.existsSync()) return const {};
-  final Object? document;
+  final File? nearest;
   try {
-    document = loadYaml(readConfigurationSync(file));
+    nearest = nearestAnalysisOptionsFile(root);
   } on Object {
     return const {};
   }
-  if (document is! YamlMap) return const {};
+  if (nearest == null) return const {};
+  final names = <String>{};
+  final seen = <String>{};
+  final pending = [nearest];
+  while (pending.isNotEmpty) {
+    final file = pending.removeLast();
+    if (!seen.add(p.normalize(file.absolute.path))) continue;
+    final Object? document;
+    try {
+      document = loadYaml(readConfigurationSync(file));
+    } on Object {
+      // 읽지 못한 파일은 건너뛴다 — 다른 파일의 근거는 남는다.
+      continue;
+    }
+    if (document is! YamlMap) continue;
+    names.addAll(_optionPackages(document));
+    for (final include in _includeValues(document)) {
+      if (include.startsWith('package:')) continue;
+      try {
+        pending.add(
+          include.startsWith('file:')
+              ? File.fromUri(Uri.parse(include))
+              : File(p.normalize(p.join(file.parent.absolute.path, include))),
+        );
+      } on Object {
+        // 풀 수 없는 include 값은 따라가지 않는다.
+      }
+    }
+  }
+  return names;
+}
+
+/// 옵션 문서의 `include:` 값들이다(문자열 하나 또는 목록).
+List<String> _includeValues(YamlMap document) => switch (document['include']) {
+  String single => [single],
+  YamlList list => list.whereType<String>().toList(),
+  _ => const <String>[],
+};
+
+/// 옵션 문서 하나가 선언한 `package:` include와 analyzer plugin 이름이다.
+Set<String> _optionPackages(YamlMap document) {
   final names = <String>{};
   // include는 단일 URI 또는 URI 목록 둘 다 허용된다 — lint 세트 패키지는
   // `package:` import 없이 도구 계약으로만 쓰인다.
-  final includes = switch (document['include']) {
-    String single => [single],
-    YamlList list => list.whereType<String>().toList(),
-    _ => const <String>[],
-  };
-  for (final include in includes) {
+  for (final include in _includeValues(document)) {
     if (!include.startsWith('package:')) continue;
     final uri = Uri.tryParse(include);
     if (uri != null && uri.pathSegments.isNotEmpty) {

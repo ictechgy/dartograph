@@ -599,11 +599,16 @@ final class ReachabilityAnalyzer {
   /// 코드가 아니라 "테스트가 유일한 호출자"라는 관측이며 삭제 권고가 아니다.
   /// `@visibleForTesting` 프로덕션 선언은 테스트 디렉터리 밖이라 루트로 남아
   /// 보수적으로 제외된다. 테스트 디렉터리 자체의 선언도 답에서 제외한다.
+  ///
+  /// [packageRoots]는 `--workspace`가 집계한 멤버 패키지의 스캔 루트 기준
+  /// 경로다. 멤버의 `pkgs/a/test/…`를 테스트 디렉터리로 판정하는 데 쓴다.
   List<DeadFinding> testOnlyDeclarations(
     GraphSnapshot graph, {
     required Map<String, RetentionReason> roots,
     List<String> limitations = const [],
+    Iterable<String> packageRoots = const [],
   }) {
+    final ownerRoots = packageRoots.toList();
     final sources = <String, String?>{
       for (final node in graph.nodes) node.id: node.sourceUri,
     };
@@ -614,7 +619,7 @@ final class ReachabilityAnalyzer {
     // 어긋나도 프로덕션 루트를 오제거(거짓 양성)하지 않고 누락(안전)으로 편향된다.
     final nonTestRoots = <String, RetentionReason>{
       for (final entry in roots.entries)
-        if (!_isTestRoot(entry.value, sources[entry.key]))
+        if (!_isTestRoot(entry.value, sources[entry.key], ownerRoots))
           entry.key: entry.value,
     };
     final testRootsChecked =
@@ -622,7 +627,7 @@ final class ReachabilityAnalyzer {
             .where(
               (entry) =>
                   nodeIds.contains(entry.key) &&
-                  _isTestRoot(entry.value, sources[entry.key]),
+                  _isTestRoot(entry.value, sources[entry.key], ownerRoots),
             )
             .map((entry) => entry.key)
             .toList()
@@ -641,7 +646,7 @@ final class ReachabilityAnalyzer {
       // 전체 루트에서도 죽었으면 일반 dead 발견이지 테스트 전용이 아니다.
       if (deadWithTests.contains(finding.id)) continue;
       // 테스트 디렉터리 내부 선언은 cartograph와 같이 답에서 제외한다.
-      if (_isTestSource(finding.source)) continue;
+      if (_isTestSource(finding.source, ownerRoots)) continue;
       // 이 선언을 살리는 실제 테스트 루트를 근거로 쓴다. 전체 테스트 루트를
       // 나열하면 대부분 이 선언에 도달하지 않아 근거가 희석되고 20개를 넘으면
       // 진짜 루트가 잘린다. test-only 선언은 모든 도달 경로가 테스트 루트에서
@@ -961,7 +966,8 @@ const _operatorNames = {'unary-'};
 /// 상단에서 한 번 만든다(감사 P4의 layer_rules 패턴 캐시와 같은 부류).
 final _operatorSymbolPattern = RegExp(r'^[+\-*/%<>=&|^~\[\]]+$');
 
-bool _isTestSource(String? source) => isTestSourceUri(source);
+bool _isTestSource(String? source, List<String> packageRoots) =>
+    isTestSourceUri(source, packageRoots: packageRoots);
 
 /// 보존 루트를 테스트 루트로 분류한다. reason과 source 접두어를 **양쪽** 요구한다.
 ///
@@ -969,8 +975,13 @@ bool _isTestSource(String? source) => isTestSourceUri(source);
 /// 프로덕션 선언이 공유하므로 source 접두어로 가른다. 양쪽을 요구하면 인덱스의
 /// 테스트 디렉터리 판정이 어긋나도 프로덕션 루트를
 /// 오제거(거짓 양성)하지 않고 누락(안전) 쪽으로 편향된다.
-bool _isTestRoot(RetentionReason reason, String? source) =>
-    reason == RetentionReason.visibleForTesting && _isTestSource(source);
+bool _isTestRoot(
+  RetentionReason reason,
+  String? source,
+  List<String> packageRoots,
+) =>
+    reason == RetentionReason.visibleForTesting &&
+    _isTestSource(source, packageRoots);
 
 /// 소스 한계는 관측된 파일에만 붙이고 전역 한계는 모든 finding에 보존한다.
 ///

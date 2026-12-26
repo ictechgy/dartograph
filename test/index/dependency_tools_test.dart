@@ -102,4 +102,86 @@ dependencies:
       expect(detected.limitations, isEmpty);
     },
   );
+  group('analysis options that apply to a workspace member', () {
+    late Directory workspace;
+    late String member;
+
+    Future<void> write(String path, String content) async {
+      final file = File('${workspace.path}/$path');
+      await file.parent.create(recursive: true);
+      await file.writeAsString(content);
+    }
+
+    setUp(() async {
+      workspace = await Directory.systemTemp.createTemp(
+        'dartograph-options-chain.',
+      );
+      addTearDown(() => workspace.delete(recursive: true));
+      member = '${workspace.path}/pkgs/member';
+      await write('pkgs/member/pubspec.yaml', 'name: member\n');
+      // 멤버는 자기 package config가 없다 — 가장 가까운 조상의 것을 쓴다.
+      await write('.dart_tool/package_config.json', '''
+{"configVersion": 2, "packages": [
+  {"name": "team_lints", "rootUri": "../deps/team_lints", "packageUri": "lib/"},
+  {"name": "shared_lints", "rootUri": "../deps/shared_lints", "packageUri": "lib/"},
+  {"name": "nested_lints", "rootUri": "../deps/nested_lints", "packageUri": "lib/"},
+  {"name": "unused_lints", "rootUri": "../deps/unused_lints", "packageUri": "lib/"}
+]}
+''');
+      // lint 세트가 다시 include하는 패키지는 멤버가 직접 쓴 것이 아니다.
+      await write(
+        'deps/team_lints/lib/lints.yaml',
+        'include: package:nested_lints/all.yaml\n',
+      );
+    });
+
+    const declared = {
+      'team_lints',
+      'shared_lints',
+      'plug',
+      'nested_lints',
+      'unused_lints',
+    };
+
+    test('the nearest ancestor options file is read', () async {
+      await write(
+        'analysis_options.yaml',
+        'include: package:team_lints/lints.yaml\n',
+      );
+
+      final detected = detectToolLikeDependencies(member, declared);
+
+      expect(detected.toolLike, {'team_lints'});
+      expect(detected.limitations, isEmpty);
+    });
+
+    test('relative includes are followed to the end, once', () async {
+      await write('pkgs/member/analysis_options.yaml', '''
+include:
+  - package:team_lints/lints.yaml
+  - ../../tool/shared.yaml
+''');
+      await write('tool/shared.yaml', '''
+include: more/base.yaml
+analyzer:
+  plugins:
+    - plug
+''');
+      // 순환 include는 한 번만 읽는다.
+      await write('tool/more/base.yaml', '''
+include:
+  - package:shared_lints/all.yaml
+  - ../shared.yaml
+''');
+      // 멤버에 자기 파일이 있으면 조상 파일은 적용되지 않는다(analyzer 규칙).
+      await write(
+        'analysis_options.yaml',
+        'include: package:unused_lints/all.yaml\n',
+      );
+
+      final detected = detectToolLikeDependencies(member, declared);
+
+      expect(detected.toolLike, {'team_lints', 'shared_lints', 'plug'});
+    });
+  });
 }

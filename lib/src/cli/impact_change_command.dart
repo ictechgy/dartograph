@@ -46,6 +46,9 @@ Future<int> _runImpactChange(
     },
     maxDepth: depth,
     limit: limit,
+    packageRoots: [
+      for (final package in before.workspacePackages) package.path,
+    ],
   );
   final current = ImpactAnalysis.analyze(
     after.graph.snapshot(),
@@ -55,6 +58,7 @@ Future<int> _runImpactChange(
     },
     maxDepth: depth,
     limit: limit,
+    packageRoots: [for (final package in after.workspacePackages) package.path],
   );
   final historicalInput = await _impactInput(
     beforeRoot,

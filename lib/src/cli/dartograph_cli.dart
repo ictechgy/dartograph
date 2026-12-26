@@ -1038,6 +1038,9 @@ Future<int> _runImpact(
       changedSymbols: changedSymbols,
       maxDepth: depthOption,
       limit: limitOption,
+      packageRoots: [
+        for (final package in indexed.workspacePackages) package.path,
+      ],
     );
     failedItems.addAll([for (final item in report.impacted) item.id]);
     if (limitOption != null && report.truncatedImpacted > 0) {
@@ -3069,6 +3072,9 @@ Future<int> _runDead(
         snapshot,
         roots: roots,
         limitations: limitations,
+        packageRoots: [
+          for (final package in indexed.workspacePackages) package.path,
+        ],
       );
     } else if (reportRedundantPublic) {
       findings = analyzer.redundantPublicDeclarations(
