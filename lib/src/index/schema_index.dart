@@ -72,6 +72,7 @@ Future<SchemaIndexResult> indexSchema(
   final linkEscapes = <String>{};
   final linkedDirectories = LinkedDirectoryVisits();
   final dartScanners = <_SchemaFileScanner>[];
+  final hierarchy = _TypeHierarchy();
   final files = indexProjectFiles(
     root,
     boundary: root.path,
@@ -98,14 +99,26 @@ Future<SchemaIndexResult> indexSchema(
       counts.unreadableFiles++;
       continue;
     }
-    final scanner = _SchemaFileScanner(relative, source, context, counts);
+    final scanner = _SchemaFileScanner(relative, source, context);
     if (file.path.endsWith('.drift')) {
       scanner.scanDriftFile();
+      counts.add(scanner.counts);
+      facts.addAll(scanner.facts);
     } else {
-      scanner.scanDartFile(file.path);
+      scanner.scanDartFile(file.path, collectInto: hierarchy);
       dartScanners.add(scanner);
     }
-    facts.addAll(scanner.facts);
+  }
+  // 인스턴스 필드의 값은 그 타입을 이어받는 선언이 모두 보인 뒤에야 믿을 수 있다.
+  // 하위 타입이 바꿀 수 있는 필드를 읽은 파일만 완성된 계층으로 다시 읽는다.
+  for (var i = 0; i < dartScanners.length; i++) {
+    final first = dartScanners[i];
+    if (first.virtualReads.any(hierarchy.mayBeOverridden)) {
+      dartScanners[i] = _SchemaFileScanner(first.path, first.source, context)
+        ..scanDartFile(first.absolutePath!, settled: hierarchy);
+    }
+    counts.add(dartScanners[i].counts);
+    facts.addAll(dartScanners[i].facts);
   }
   await _attachDeclarationIds(root.path, dartScanners);
   facts.sort(_compareFacts);
@@ -286,6 +299,24 @@ final class _SchemaCounts {
 
   /// 지원 표면 밖 SQL 패키지별 import 파일 수다.
   final unsupportedFiles = <String, int>{};
+
+  /// 한 파일의 계수를 전체 장부에 더한다.
+  void add(_SchemaCounts file) {
+    dynamicRelations += file.dynamicRelations;
+    skippedSqlLiterals += file.skippedSqlLiterals;
+    driftUnverifiedNames += file.driftUnverifiedNames;
+    invalidNames += file.invalidNames;
+    unreadableFiles += file.unreadableFiles;
+    parseErrorFiles += file.parseErrorFiles;
+    nonRelationalFileCount += file.nonRelationalFileCount;
+    unsupportedFileCount += file.unsupportedFileCount;
+    for (final MapEntry(:key, :value) in file.nonRelationalFiles.entries) {
+      nonRelationalFiles.update(key, (n) => n + value, ifAbsent: () => value);
+    }
+    for (final MapEntry(:key, :value) in file.unsupportedFiles.entries) {
+      unsupportedFiles.update(key, (n) => n + value, ifAbsent: () => value);
+    }
+  }
 }
 
 /// 파일 밖에서 한 번 읽는 프로젝트 설정 — pubspec 의존성과 drift 명명 규칙이다.
@@ -506,13 +537,18 @@ bool _isHighSurrogate(int unit) => unit >= 0xD800 && unit <= 0xDBFF;
 
 /// 한 파일의 스캔 상태 — 사실 방출과 위치 계산을 맡는다.
 final class _SchemaFileScanner {
-  _SchemaFileScanner(this.path, this.source, this.context, this.counts)
+  _SchemaFileScanner(this.path, this.source, this.context)
     : lineInfo = LineInfo.fromContent(source);
 
   final String path;
   final String source;
   final _ProjectContext context;
-  final _SchemaCounts counts;
+
+  /// 이 파일 하나의 계수다 — 파일을 다시 읽으면 통째로 바꿔 끼운다.
+  final counts = _SchemaCounts();
+
+  /// 값을 믿고 읽은 인스턴스 필드(선언 타입 이름과 필드 이름)다.
+  final virtualReads = <_VirtualField>{};
   final LineInfo lineInfo;
   final facts = <Map<String, Object?>>[];
 
@@ -534,7 +570,13 @@ final class _SchemaFileScanner {
     }
   }
 
-  void scanDartFile(String absolutePath) {
+  /// [collectInto]는 첫 패스가 타입 계층을 모으는 곳이고, [settled]는 모든 파일을
+  /// 본 뒤의 계층이다 — 주어지면 하위 타입이 바꿀 수 있는 인스턴스 필드를 믿지 않는다.
+  void scanDartFile(
+    String absolutePath, {
+    _TypeHierarchy? collectInto,
+    _TypeHierarchy? settled,
+  }) {
     this.absolutePath = absolutePath;
     final parsed = parseString(
       content: source,
@@ -544,7 +586,8 @@ final class _SchemaFileScanner {
     if (parsed.errors.isNotEmpty) counts.parseErrorFiles++;
     final imported = _importedPackages(parsed.unit);
     _countObservedPackages(imported);
-    final bindings = _StringBindings();
+    collectInto?.collect(parsed.unit);
+    final bindings = _StringBindings(virtualReads, settled);
     final gated = _GatedVisitor(
       this,
       _Surfaces(imported, context.dependencies),
@@ -658,7 +701,26 @@ String? _packageName(String? uri) {
 /// 가리면 값을 모른다. 다른 클래스의 필드나 다른 함수의 지역 상수는 범위 밖이라
 /// 보이지 않는다. 파일에 선언이 없는 이름(import·상속)은 풀지 않는다 — 잘못된
 /// 관계명을 싣는 오귀속보다 사용 지점의 동적 근거가 낫다.
+///
+/// 이 순서는 Dart의 식별자 찾기와 같다. 클래스 범위에는 그 클래스가 직접 선언한
+/// 멤버만 있어서, 물려받은 멤버보다 같은 파일의 최상위 선언이 먼저 잡힌다
+/// (`const table = 'users'`가 있으면 상위 클래스의 `table` getter를 물려받은
+/// 클래스의 `table`도 최상위 상수다). 어휘 범위에서 못 찾은 이름만 `this.이름`이
+/// 된다.
+///
+/// 인스턴스 필드는 가상이다 — 메서드 안의 `table`은 `this.table`이고, 그
+/// 메서드를 물려받은 하위 타입이 `table`을 재정의하면 다른 값을 읽는다. 그래서
+/// 인스턴스 필드의 초기값은 [_TypeHierarchy]가 재정의 가능성을 부정할 때만 믿는다.
+/// static 필드와 최상위·지역 상수는 재정의되지 않는다.
 final class _StringBindings {
+  _StringBindings(this._virtualReads, this._settled);
+
+  /// 값을 믿고 읽은 인스턴스 필드를 적는 곳이다.
+  final Set<_VirtualField> _virtualReads;
+
+  /// 모든 파일을 본 뒤의 계층이다. null이면 첫 패스라 읽은 필드를 적기만 한다.
+  final _TypeHierarchy? _settled;
+
   /// 범위 노드별 선언표다. 값이 null인 이름은 값을 모르는 선언이다.
   final _scopes = Map<AstNode, Map<String, StringLiteral?>>.identity();
 
@@ -674,9 +736,30 @@ final class _StringBindings {
       // 지역 변수는 선언 뒤에서만 읽을 수 있다.
       final local = scope is! CompilationUnit && !_isTypeDeclaration(scope);
       if (local && literal.offset > use.offset) return null;
+      final field = _instanceField(scope, literal, name);
+      if (field != null) {
+        if (_settled?.mayBeOverridden(field) ?? false) return null;
+        _virtualReads.add(field);
+      }
       return (value: value, literal: literal);
     }
     return null;
+  }
+
+  /// [literal]이 [scope] 타입의 인스턴스 필드 초기값이면 그 필드다.
+  static _VirtualField? _instanceField(
+    AstNode scope,
+    StringLiteral literal,
+    String name,
+  ) {
+    final owner = _typeDeclarationName(scope);
+    final declaration = literal.parent?.parent?.parent;
+    if (owner == null ||
+        declaration is! FieldDeclaration ||
+        declaration.isStatic) {
+      return null;
+    }
+    return (type: owner, member: name);
   }
 
   static bool _isTypeDeclaration(AstNode node) =>
@@ -800,6 +883,187 @@ final class _DeclaredNames extends RecursiveAstVisitor<void> {
   void visitDeclaredVariablePattern(DeclaredVariablePattern node) {
     names.add(node.name.lexeme);
     super.visitDeclaredVariablePattern(node);
+  }
+}
+
+/// 인스턴스 필드 하나 — 선언 타입 이름과 필드 이름이다.
+typedef _VirtualField = ({String type, String member});
+
+/// 하위 타입을 가질 수 있는 타입 선언의 이름이다. extension과 extension type은
+/// 인스턴스 필드를 선언하지 못하고 가상 호출도 없다.
+String? _typeDeclarationName(AstNode node) => switch (node) {
+  ClassDeclaration() => node.namePart.typeName.lexeme,
+  MixinDeclaration() => node.name.lexeme,
+  EnumDeclaration() => node.namePart.typeName.lexeme,
+  _ => null,
+};
+
+/// 스캔한 Dart 파일 전체의 타입 선언을 이름으로 묶은 계층이다.
+///
+/// 구문만 보므로 이름이 같은 선언은 한 타입으로 합치고, 상위 타입도 절에 적힌
+/// 이름으로 잇는다(import 접두사는 뗀다). 그래서 답은 한쪽으로만 틀린다 —
+/// 재정의가 없는데 있다고 할 수는 있어도, 스캔한 파일 안의 재정의를 놓치지는
+/// 않는다. 스캔 범위 밖(다른 패키지)의 하위 타입은 보지 못한다.
+final class _TypeHierarchy {
+  /// 이름별 선언 수다. 둘 이상이면 어느 선언의 하위 타입인지 가릴 수 없다.
+  final _declared = <String, int>{};
+
+  /// 이름별 상위 타입 이름(extends·with·implements·on·별칭 대상)이다.
+  final _supers = <String, Set<String>>{};
+
+  /// 이름별 `with` 절 이름이다 — 프로젝트 밖 mixin은 멤버를 볼 수 없다.
+  final _mixins = <String, Set<String>>{};
+
+  /// 이름별로 직접 선언한 인스턴스 멤버(필드·getter·메서드) 이름이다.
+  final _members = <String, Set<String>>{};
+
+  Map<String, Set<String>>? _subtypes;
+  final _verdicts = <_VirtualField, bool>{};
+
+  void collect(CompilationUnit unit) {
+    for (final declaration in unit.declarations) {
+      switch (declaration) {
+        case ClassDeclaration():
+          _add(
+            declaration.namePart.typeName.lexeme,
+            supers: [
+              ?declaration.extendsClause?.superclass,
+              ...?declaration.implementsClause?.interfaces,
+            ],
+            mixins: declaration.withClause?.mixinTypes,
+            body: declaration,
+          );
+        case MixinDeclaration():
+          _add(
+            declaration.name.lexeme,
+            supers: [
+              ...?declaration.onClause?.superclassConstraints,
+              ...?declaration.implementsClause?.interfaces,
+            ],
+            body: declaration,
+          );
+        case EnumDeclaration():
+          _add(
+            declaration.namePart.typeName.lexeme,
+            supers: [...?declaration.implementsClause?.interfaces],
+            mixins: declaration.withClause?.mixinTypes,
+            body: declaration,
+          );
+        case ClassTypeAlias():
+          _add(
+            declaration.name.lexeme,
+            supers: [
+              declaration.superclass,
+              ...?declaration.implementsClause?.interfaces,
+            ],
+            mixins: declaration.withClause.mixinTypes,
+          );
+        case GenericTypeAlias(:final NamedType type):
+          // `typedef Alias = A;` — 별칭을 거친 상속도 같은 타입으로 닿는다.
+          _add(declaration.name.lexeme, supers: [type]);
+        default:
+      }
+    }
+  }
+
+  void _add(
+    String name, {
+    required List<NamedType> supers,
+    List<NamedType>? mixins,
+    AstNode? body,
+  }) {
+    _subtypes = null;
+    _verdicts.clear();
+    _declared.update(name, (n) => n + 1, ifAbsent: () => 1);
+    final mixedIn = {
+      for (final type in mixins ?? const <NamedType>[]) type.name.lexeme,
+    };
+    (_mixins[name] ??= {}).addAll(mixedIn);
+    (_supers[name] ??= {})
+      ..addAll(supers.map((type) => type.name.lexeme))
+      ..addAll(mixedIn);
+    if (body != null) {
+      final members = _InstanceMemberNames();
+      body.visitChildren(members);
+      (_members[name] ??= {}).addAll(members.names);
+    }
+  }
+
+  /// [field]를 선언한 타입의 인스턴스가 아닌 객체에서 그 타입의 메서드가 돌 때
+  /// [field]가 다른 선언으로 읽힐 수 있는지 본다.
+  bool mayBeOverridden(_VirtualField field) =>
+      _verdicts[field] ??= _overridden(field.type, field.member);
+
+  bool _overridden(String type, String member) {
+    final subtypes = _reach(type, _subtypes ??= _reversed())..remove(type);
+    if (subtypes.isEmpty) return false;
+    // 같은 이름의 선언이 여럿이면 하위 타입이 어느 쪽을 잇는지 모른다.
+    if (_declared[type]! > 1) return true;
+    final below = _reach(type, _supers);
+    for (final subtype in subtypes) {
+      for (final name in {subtype, ..._reach(subtype, _supers)}) {
+        if (name == type) continue;
+        if (_members[name]?.contains(member) ?? false) return true;
+        // 프로젝트 밖 mixin은 그 이름을 선언할 수 있다. [type]이 이미 깔고 있는
+        // mixin은 [type]의 필드보다 아래라 제외한다.
+        final unseen = _mixins[name]?.any(
+          (mixin) => !_declared.containsKey(mixin) && !below.contains(mixin),
+        );
+        if (unseen ?? false) return true;
+      }
+    }
+    return false;
+  }
+
+  Map<String, Set<String>> _reversed() {
+    final reversed = <String, Set<String>>{};
+    for (final MapEntry(:key, :value) in _supers.entries) {
+      for (final parent in value) {
+        (reversed[parent] ??= {}).add(key);
+      }
+    }
+    return reversed;
+  }
+
+  /// [start]에서 [edges]를 따라 닿는 이름들이다. [start]는 순환일 때만 든다.
+  static Set<String> _reach(String start, Map<String, Set<String>> edges) {
+    final seen = <String>{};
+    final pending = [...?edges[start]];
+    while (pending.isNotEmpty) {
+      final name = pending.removeLast();
+      if (seen.add(name)) pending.addAll(edges[name] ?? const {});
+    }
+    return seen;
+  }
+}
+
+/// 타입 선언이 직접 선언하는 인스턴스 멤버 이름이다. setter는 getter를 바꾸지
+/// 못해 뺀다. 선언 머리의 매개변수(선언 생성자의 필드)는 넣는다.
+final class _InstanceMemberNames extends RecursiveAstVisitor<void> {
+  final names = <String>{};
+
+  @override
+  void visitFieldDeclaration(FieldDeclaration node) {
+    if (node.isStatic) return;
+    for (final variable in node.fields.variables) {
+      names.add(variable.name.lexeme);
+    }
+  }
+
+  @override
+  void visitMethodDeclaration(MethodDeclaration node) {
+    if (!node.isStatic && !node.isSetter) names.add(node.name.lexeme);
+  }
+
+  @override
+  void visitConstructorDeclaration(ConstructorDeclaration node) {}
+
+  @override
+  void visitFormalParameterList(FormalParameterList node) {
+    for (final parameter in node.parameters) {
+      final name = parameter.name?.lexeme;
+      if (name != null) names.add(name);
+    }
   }
 }
 
@@ -1004,7 +1268,7 @@ final class _GatedVisitor extends RecursiveAstVisitor<void> {
     if (!_columnNameShape.hasMatch(literal.value)) return;
     scanner.emit(
       table,
-      method: escapeName(literal.value),
+      method: literal.value,
       offset: literal.offset,
       node: literal,
     );
@@ -1072,7 +1336,7 @@ final class _GatedVisitor extends RecursiveAstVisitor<void> {
     final column = named == null ? variable.name.lexeme : _literalValue(named)!;
     scanner.emit(
       table,
-      method: escapeName(column),
+      method: column,
       offset: variable.name.offset,
       symbol: '$className.${variable.name.lexeme}',
     );
@@ -1190,7 +1454,7 @@ final class _DriftTable {
     if (column == null) return;
     scanner.emit(
       table,
-      method: escapeName(column),
+      method: column,
       offset: name.offset,
       symbol: '$className.${name.lexeme}',
     );

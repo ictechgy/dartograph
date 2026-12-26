@@ -281,6 +281,242 @@ enum Kind {
     );
   });
 
+  group('인스턴스 필드의 테이블 이름', () {
+    /// `선언.메서드` 이름별 채널이다(동적은 `~`).
+    Future<Map<String, String>> channels() async {
+      final result = await indexSchema(root.path);
+      return {
+        for (final fact in result.facts)
+          '${(fact['symbol']! as Map)['qualifiedName']}':
+              '${fact['dynamic'] == true ? '~' : ''}${fact['channel']}',
+      };
+    }
+
+    test('하위 타입이 재정의하면 물려준 메서드의 값을 확정하지 않는다', () async {
+      await write('lib/people.dart', r"""
+import 'package:sqflite/sqflite.dart';
+
+class People {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class Invoices extends People {
+  @override
+  String get table => 'invoices';
+}
+
+class Plain {
+  final table = 'plain';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class PlainChild extends Plain {
+  Future<void> more(Database db) => db.delete('sessions');
+}
+
+class Alone {
+  final table = 'alone';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class Fixed {
+  static const table = 'fixed';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class FixedChild extends Fixed {
+  String get table => 'other';
+}
+""");
+
+      expect(await channels(), {
+        // Invoices 객체에서 People.run은 invoices를 읽는다.
+        'People.run': '~table',
+        // 재정의 없는 하위 타입, 하위 타입 없는 클래스, static 상수는 그대로다.
+        'Plain.run': 'plain',
+        'PlainChild.more': 'sessions',
+        'Alone.run': 'alone',
+        'Fixed.run': 'fixed',
+      });
+    });
+
+    test('다른 파일·mixin·별칭·mixin 적용을 거친 재정의도 본다', () async {
+      await write('lib/base.dart', r"""
+import 'package:sqflite/sqflite.dart';
+
+class Remote {
+  final table = 'remote';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class Mixed {
+  final table = 'mixed';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class Aliased {
+  final table = 'aliased';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class Applied {
+  final table = 'applied';
+  Future<void> run(Database db) => db.query(table);
+}
+
+mixin Shared {
+  final table = 'shared';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class Outside {
+  final table = 'outside';
+  Future<void> run(Database db) => db.query(table);
+}
+""");
+      await write('lib/children.dart', r"""
+import 'package:other/other.dart';
+
+import 'base.dart' as base;
+
+class RemoteChild extends base.Remote {
+  @override
+  String get table => 'elsewhere';
+}
+
+mixin Renamed {
+  String get table => 'renamed';
+}
+
+// Renamed는 Mixed와 아무 관계가 없지만 MixedChild 안에서 Mixed.table을 덮는다.
+class MixedChild extends base.Mixed with Renamed {}
+
+typedef Alias = base.Aliased;
+
+class AliasedChild extends Alias {
+  @override
+  final table = 'through_alias';
+}
+
+class AppliedChild = base.Applied with Renamed;
+
+enum Kind with base.Shared {
+  one;
+
+  @override
+  String get table => 'kinds';
+}
+
+// 프로젝트 밖 mixin의 멤버는 볼 수 없다.
+class OutsideChild extends base.Outside with ExternalMixin {}
+""");
+
+      expect(await channels(), {
+        'Remote.run': '~table',
+        'Mixed.run': '~table',
+        'Aliased.run': '~table',
+        'Applied.run': '~table',
+        'Shared.run': '~table',
+        'Outside.run': '~table',
+      });
+    });
+
+    test('이름이 같은 두 선언 중 하나에 하위 타입이 있으면 둘 다 확정하지 않는다', () async {
+      await write('lib/a.dart', r"""
+import 'package:sqflite/sqflite.dart';
+
+class Dao {
+  final table = 'first';
+  Future<void> run(Database db) => db.query(table);
+}
+""");
+      await write('lib/b.dart', r"""
+import 'package:sqflite/sqflite.dart';
+
+class Dao {
+  final table = 'second';
+  Future<void> other(Database db) => db.query(table);
+}
+
+class Child extends Dao {}
+""");
+
+      expect(await channels(), {'Dao.run': '~table', 'Dao.other': '~table'});
+    });
+
+    test('같은 파일의 최상위 상수는 물려받은 getter보다 먼저 잡힌다', () async {
+      // Dart의 식별자 찾기는 어휘 범위가 먼저다. 클래스 범위에는 직접 선언한
+      // 멤버만 있어서, 아래 Child.run의 `table`은 `this.table`이 아니라 최상위
+      // 상수다(실행하면 users가 나온다).
+      await write('lib/lexical.dart', r"""
+import 'package:sqflite/sqflite.dart';
+
+const table = 'users';
+
+class Base {
+  String get table => 'orders';
+  Future<void> own(Database db) => db.query(table);
+}
+
+class Child extends Base {
+  Future<void> run(Database db) => db.query(table);
+}
+
+mixin Named {
+  String get table => 'mixed';
+}
+
+class WithMixin with Named {
+  Future<void> run(Database db) => db.query(table);
+}
+""");
+
+      expect(await channels(), {
+        'Base.own': '~table',
+        'Child.run': 'users',
+        'WithMixin.run': 'users',
+      });
+    });
+  });
+
+  test('컬럼 이름은 원문 그대로, 관계 이름만 세그먼트를 escape한다', () async {
+    await write('lib/entities.dart', r"""
+import 'package:drift/drift.dart';
+import 'package:floor/floor.dart';
+
+@Entity(tableName: 'a.b%')
+class Odd {
+  @ColumnInfo(name: 'a.b%')
+  final String dotted;
+  @ColumnInfo(name: 'price%C3%A4')
+  final String encoded;
+  @ColumnInfo(name: 'bad\u0001name')
+  final String control;
+  Odd(this.dotted, this.encoded, this.control);
+}
+
+class Totals extends Table {
+  @override
+  String get tableName => 'totals.v1';
+  IntColumn get total => integer().named('total.%')();
+  TextColumn get label => text().named('label%2E')();
+}
+""");
+
+    final result = await indexSchema(root.path);
+
+    expect(summarize(result), [
+      'a%2Eb%25@4',
+      'a%2Eb%25#a.b%@7',
+      'a%2Eb%25#price%C3%A4@9',
+      'totals%2Ev1@15',
+      'totals%2Ev1#total.%@18',
+      'totals%2Ev1#label%2E@19',
+    ]);
+    expect(result.limitations, [startsWith('invalid-relation-names: 1 ')]);
+  });
+
   test('sqlite3·postgres·drift custom 쿼리의 SQL 인자를 읽는다', () async {
     await write('lib/sqlite.dart', r'''
 import 'package:sqlite3/sqlite3.dart';
