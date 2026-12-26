@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -19,7 +20,120 @@ Matcher _refused(AnalysisGitRefusal refusal) => throwsA(
   ),
 );
 
+/// 스트림과 종료 코드를 시험이 정하는 프로세스다. 실제 파이프로는 읽기 오류를
+/// 만들 수 없다.
+final class _ScriptedProcess implements Process {
+  _ScriptedProcess({required this.stdout, required this.stderr, int? exit}) {
+    if (exit != null) _exit.complete(exit);
+  }
+
+  @override
+  final Stream<List<int>> stdout;
+
+  @override
+  final Stream<List<int>> stderr;
+
+  final _exit = Completer<int>();
+  final signals = <ProcessSignal>[];
+
+  @override
+  Future<int> get exitCode => _exit.future;
+
+  @override
+  IOSink get stdin =>
+      IOSink(StreamController<List<int>>()..stream.drain<void>());
+
+  @override
+  int get pid => 0;
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    signals.add(signal);
+    if (!_exit.isCompleted) _exit.complete(-15);
+    return true;
+  }
+}
+
+/// [chunks]를 낸 뒤 [failure]가 있으면 오류로, 없으면 정상으로 끝나는 스트림이다.
+Stream<List<int>> _bytes(List<List<int>> chunks, {Object? failure}) async* {
+  yield* Stream.fromIterable(chunks);
+  if (failure != null) throw failure;
+}
+
 void main() {
+  group('superviseAnalysisGit', () {
+    const limits = AnalysisGitLimits(terminationGrace: Duration(seconds: 1));
+
+    test('returns the bytes of a git whose streams end cleanly', () async {
+      final process = _ScriptedProcess(
+        stdout: _bytes([utf8.encode('a\n'), utf8.encode('b\n')]),
+        stderr: _bytes([utf8.encode('warning\n')]),
+        exit: 0,
+      );
+
+      final result = await superviseAnalysisGit(process, limits);
+
+      expect(result.exitCode, 0);
+      expect(utf8.decode(result.stdout), 'a\nb\n');
+      expect(process.signals, isEmpty);
+    });
+
+    test('a stdout read error is not the end of the output', () async {
+      // 종료 코드가 0이어도, 오류 앞까지 받은 경로 목록은 잘렸을 수 있다.
+      final process = _ScriptedProcess(
+        stdout: _bytes([
+          utf8.encode('lib/a.dart\n'),
+        ], failure: const FileSystemException('read failed')),
+        stderr: _bytes(const []),
+        exit: 0,
+      );
+
+      await expectLater(
+        superviseAnalysisGit(process, limits),
+        _refused(AnalysisGitRefusal.outputUnreadable),
+      );
+      expect(process.signals, [ProcessSignal.sigterm]);
+    });
+
+    test('a stderr read error stops a git that is still running', () async {
+      final process = _ScriptedProcess(
+        stdout: StreamController<List<int>>().stream,
+        stderr: _bytes(
+          const [],
+          failure: const FileSystemException('read failed'),
+        ),
+      );
+
+      await expectLater(
+        superviseAnalysisGit(process, limits),
+        _refused(AnalysisGitRefusal.outputUnreadable),
+      );
+      expect(process.signals, [ProcessSignal.sigterm]);
+    });
+
+    test('stderr is read up to its own limit', () async {
+      final chunk = List<int>.filled(1024, 0x2e);
+      Future<Object> run(int count) => superviseAnalysisGit(
+        _ScriptedProcess(
+          stdout: _bytes(const []),
+          stderr: _bytes(List.filled(count, chunk)),
+          exit: 0,
+        ),
+        const AnalysisGitLimits(
+          stderrLimit: 4096,
+          terminationGrace: Duration(seconds: 1),
+        ),
+      );
+
+      // 상한까지는 버리고 계속 읽는다. 한 바이트라도 넘으면 끝낸다.
+      expect(await run(4), isA<Object>());
+      await expectLater(
+        run(5),
+        _refused(AnalysisGitRefusal.outputLimitExceeded),
+      );
+    });
+  });
+
   group('parseFilterDriverNames', () {
     test('takes everything between filter. and the last key as the name', () {
       expect(
@@ -373,6 +487,41 @@ void main() {
           ),
           _refused(AnalysisGitRefusal.outputLimitExceeded),
         );
+      },
+      skip: Platform.isWindows ? 'the fixture plants POSIX sh scripts' : false,
+    );
+
+    test(
+      'stops a git that writes to stderr without end',
+      () async {
+        final marker = File(p.join(workspace.path, 'survived'));
+        final loud = File(p.join(workspace.path, 'loud-stderr-git'))
+          ..writeAsStringSync(
+            '#!/bin/sh\n'
+            'i=0\n'
+            'while [ \$i -lt 4096 ]; do\n'
+            '  printf "%01024d" 0 >&2\n'
+            '  i=\$((i+1))\n'
+            'done\n'
+            'sleep 30\n'
+            'echo late > "${marker.path}"\n',
+          );
+        Process.runSync('chmod', ['+x', loud.path]);
+        final watch = Stopwatch()..start();
+
+        await expectLater(
+          AnalysisGit.run(
+            workspace.path,
+            const ['status'],
+            executable: loud.path,
+            limits: const AnalysisGitLimits(stderrLimit: 64 * 1024),
+          ),
+          _refused(AnalysisGitRefusal.outputLimitExceeded),
+        );
+
+        // 제한 시간(2분)을 기다리지 않고 끝내고, 자식도 뒤늦게 쓰지 않는다.
+        expect(watch.elapsed, lessThan(const Duration(seconds: 15)));
+        expect(marker.existsSync(), isFalse);
       },
       skip: Platform.isWindows ? 'the fixture plants POSIX sh scripts' : false,
     );

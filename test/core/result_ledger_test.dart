@@ -129,6 +129,92 @@ void main() {
     expect(damaged.entries.map((e) => e.command), ['dead', 'rules']);
   });
 
+  test(
+    'an entry over the line limit is shortened before it is written',
+    () async {
+      final ledger = ResultLedger(directory.path);
+      final ids = [
+        for (var index = 0; index < 20000; index++)
+          'project:lib/src/generated/module_$index.dart::'
+              'GeneratedDeclarationNumber$index',
+      ];
+      final entry = LedgerEntry(
+        recordedAt: DateTime.utc(2026, 9, 16),
+        toolVersion: '1.0.0',
+        command: 'dead',
+        exitCode: 1,
+        failedItems: ids,
+      );
+      expect(
+        utf8.encode(jsonEncode(entry.toJson())).length,
+        greaterThan(ledgerLineLimit),
+      );
+
+      final written = await ledger.append(entry);
+      await ledger.append(_entry('rules'));
+
+      // 쓴 줄은 읽기 상한 안이고, 덜어 낸 수가 줄에 남는다.
+      final lines = await ledger.file.readAsLines();
+      expect(
+        utf8.encode(lines.first).length,
+        lessThanOrEqualTo(ledgerLineLimit),
+      );
+      expect(written.failedItemsOmitted, greaterThan(0));
+      expect(
+        written.failedItems.length + written.failedItemsOmitted,
+        ids.length,
+      );
+      expect(written.failedItems, ids.sublist(0, written.failedItems.length));
+
+      final read = await ledger.read();
+      expect(read.skippedLines, 0);
+      expect(read.entries.map((e) => e.command), ['dead', 'rules']);
+      expect(read.entries.first.exitCode, 1);
+      expect(read.entries.first.failedItems, written.failedItems);
+      expect(read.entries.first.failedItemsOmitted, written.failedItemsOmitted);
+    },
+  );
+
+  test('an entry within the limit is written as it is', () async {
+    final ledger = ResultLedger(directory.path);
+    final entry = LedgerEntry(
+      recordedAt: DateTime.utc(2026, 9, 16),
+      toolVersion: '1.0.0',
+      command: 'dead',
+      exitCode: 1,
+      failedItems: const ['a', 'b'],
+    );
+
+    expect(identical(await ledger.append(entry), entry), isTrue);
+    expect(
+      await ledger.file.readAsString(),
+      isNot(contains('failedItemsOmitted')),
+    );
+  });
+
+  test(
+    'an entry that cannot fit even without failed items is refused',
+    () async {
+      final ledger = ResultLedger(directory.path);
+      await ledger.append(_entry('dead'));
+      final before = await ledger.file.readAsBytes();
+      final entry = LedgerEntry(
+        recordedAt: DateTime.utc(2026, 9, 16),
+        toolVersion: '1.0.0',
+        command: 'dead',
+        exitCode: 1,
+        inputs: {'baseline': 'x' * (ledgerLineLimit + 1)},
+        failedItems: const ['a'],
+      );
+
+      await expectLater(
+        ledger.append(entry),
+        throwsA(isA<LedgerLineLimitException>()),
+      );
+      expect(await ledger.file.readAsBytes(), before);
+    },
+  );
+
   test('an unterminated oversized tail counts as one skipped line', () async {
     final ledger = ResultLedger(directory.path);
     await ledger.append(_entry('dead'));

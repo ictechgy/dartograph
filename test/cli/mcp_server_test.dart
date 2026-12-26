@@ -512,7 +512,7 @@ void main() {
           'closedApp': true,
         },
       }),
-      // 문자열 'true'도 불리언과 같이 해석한다 — 프롬프트 인자 해석과 같은 기준.
+      // 문자열 'true'는 불리언이 아니다 — 실행 전에 거부한다.
       request(41, 'tools/call', {
         'name': verifyToolName,
         'arguments': {
@@ -523,14 +523,16 @@ void main() {
       }),
     ]);
 
-    for (final response in responses) {
-      final result = response['result'] as Map<String, Object?>;
-      expect(result['isError'], isTrue);
-      expect(
-        ((result['content'] as List).single as Map)['text'],
-        contains('closedApp is only valid for command dead'),
-      );
-    }
+    final result = responses[0]['result'] as Map<String, Object?>;
+    expect(result['isError'], isTrue);
+    expect(
+      ((result['content'] as List).single as Map)['text'],
+      contains('closedApp is only valid for command dead'),
+    );
+    expect(
+      invalidParamsOf(responses[1]),
+      'Invalid arguments: closedApp must be a boolean',
+    );
   });
 
   test(
@@ -1722,32 +1724,56 @@ void main() {
     },
   );
 
-  test('boolean arguments also accept the strings true and false', () async {
+  test('boolean arguments are JSON booleans only', () async {
     writeSource(directory.path, 'class Foo {}');
-    final responses = await exchange([
-      // strict: "true"가 조용히 꺼진 게이트가 되지 않는다.
-      request(1, 'tools/call', {
-        'name': verifyToolName,
-        'arguments': {
-          'packageRoot': directory.path,
-          'command': 'cycles',
-          'strict': 'true',
-          'workspace': 'false',
-        },
-      }),
-      request(2, 'tools/call', {
+    Object verify(int id, Map<String, Object?> flags) =>
+        request(id, 'tools/call', {
+          'name': verifyToolName,
+          'arguments': {
+            'packageRoot': directory.path,
+            'command': 'cycles',
+            ...flags,
+          },
+        });
+    Object explore(int id, Map<String, Object?> flags) => request(
+      id,
+      'tools/call',
+      {
         'name': dependencyToolName,
-        'arguments': {
-          'packageRoot': directory.path,
-          'symbol': 'Foo',
-          'depth': null,
-          'withSource': 'false',
-        },
-      }),
+        'arguments': {'packageRoot': directory.path, 'symbol': 'Foo', ...flags},
+      },
+    );
+
+    final responses = await exchange([
+      // strict: "true"나 null이 조용히 꺼진 게이트로 성공하지 않는다.
+      verify(1, {'strict': 'true'}),
+      verify(2, {'strict': null}),
+      verify(3, {'workspace': 'false'}),
+      verify(4, {'workspace': null}),
+      verify(5, {'closedApp': null}),
+      explore(6, {'withSource': 'false'}),
+      explore(7, {'withSource': null}),
+      explore(8, {'workspace': 'true'}),
+      // 선언한 타입의 값과, 불리언이 아닌 자리의 null은 그대로 받는다.
+      verify(9, {'strict': true, 'workspace': false}),
+      explore(10, {'withSource': false, 'depth': null}),
     ]);
 
-    expect(textOf(responses[0]), startsWith('exitCode: 0\n'));
-    expect((responses[1]['result'] as Map)['isError'], isFalse);
+    expect(
+      [for (final response in responses.take(8)) invalidParamsOf(response)],
+      [
+        'Invalid arguments: strict must be a boolean',
+        'Invalid arguments: strict must be a boolean',
+        'Invalid arguments: workspace must be a boolean',
+        'Invalid arguments: workspace must be a boolean',
+        'Invalid arguments: closedApp must be a boolean',
+        'Invalid arguments: withSource must be a boolean',
+        'Invalid arguments: withSource must be a boolean',
+        'Invalid arguments: workspace must be a boolean',
+      ],
+    );
+    expect(textOf(responses[8]), startsWith('exitCode: 0\n'));
+    expect((responses[9]['result'] as Map)['isError'], isFalse);
   });
 
   test(

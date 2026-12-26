@@ -355,6 +355,28 @@ void main() {
     );
   });
 
+  test('a git whose output could not be read is diagnosed', () async {
+    final errors = StringBuffer();
+
+    final status = await runDartograph(
+      ['affected', 'HEAD', directory.path],
+      output: StringBuffer(),
+      error: errors,
+      indexPackage: (_) async => indexed,
+      changedFilesSince: (_, _) async => throw const ChangedFilesException(
+        refusal: AnalysisGitRefusal.outputUnreadable,
+      ),
+    );
+
+    expect(status, ExitStatus.failure.code);
+    expect(
+      errors.toString(),
+      'Changed files could not be computed: reading the output of git '
+      'failed, so dartograph stopped it and discarded the partial result. '
+      'Retry.\n',
+    );
+  });
+
   test('index failures are not blamed on git', () async {
     final errors = StringBuffer();
     final status = await runDartograph(

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -170,20 +171,25 @@ Future<int> _dispatch(
   final ledger = _extractLedgerDirectory(arguments, stderrSink);
   if (ledger == null) return ExitStatus.usage.code;
   final failedItems = <String>[];
-  final code = await _dispatchCommand(
-    ledger.arguments,
-    stdoutSink,
-    stderrSink,
-    indexSource,
-    changedFilesSince,
-    now,
-    failedItems,
+  final parsedRoot = _ParsedRoot();
+  final code = await runZoned(
+    () => _dispatchCommand(
+      ledger.arguments,
+      stdoutSink,
+      stderrSink,
+      indexSource,
+      changedFilesSince,
+      now,
+      failedItems,
+    ),
+    zoneValues: {_parsedRootKey: parsedRoot},
   );
   final directory = ledger.directory;
   if (directory != null) {
     await _recordRun(
       directory,
       ledger.arguments,
+      parsedRoot.path,
       code,
       failedItems,
       now ?? DateTime.now,
@@ -644,15 +650,35 @@ Future<String?> _observeCommit(String? packageRoot) async {
   }
 }
 
+/// 실행 중인 명령의 파서가 정한 패키지 루트를 원장 기록에 전하는 자리다.
+///
+/// 루트의 자리는 명령마다 다르고(`dead ROOT --format json`처럼 옵션 앞에 올 수
+/// 있다) 그 자리를 아는 것은 그 명령의 파서뿐이다. 파서가 [_noteParsedRoot]로
+/// 적고 [_dispatch]가 읽는다. zone 값이라 같은 프로세스에서 겹쳐 도는 실행
+/// (MCP 요청, 테스트)이 서로의 루트를 보지 않는다.
+final class _ParsedRoot {
+  String? path;
+}
+
+const _parsedRootKey = #_dartographParsedRoot;
+
+/// 명령의 파서가 패키지 루트 인자를 [root]로 정했음을 적는다.
+void _noteParsedRoot(String root) {
+  final slot = Zone.current[_parsedRootKey];
+  if (slot is _ParsedRoot) slot.path = root;
+}
+
 /// 원장 commit을 읽을 패키지 루트다. 정할 수 없으면 null이다.
 ///
-/// 패키지 루트는 명령의 마지막 위치 인자다. 그 자리가 실제 디렉터리가 아니면
-/// (루트 없는 명령, 사용법 오류) commit을 추정하지 않는다. `compare`는 루트가
-/// 둘이라 어느 한쪽의 HEAD를 실행의 commit으로 적지 않는다.
-String? _ledgerPackageRoot(List<String> arguments) {
-  if (arguments.length < 2 || arguments.first == 'compare') return null;
-  final candidate = arguments.last;
-  if (candidate.startsWith('-')) return null;
+/// 명령의 파서가 정한 루트([parsedRoot])가 먼저다. 파서가 루트에 닿기 전에 끝난
+/// 실행(사용법 오류)은 마지막 위치 인자를 본다 — 옵션의 값은 위치 인자가 아니라서
+/// `dead --format json`의 `json`이나 `--baseline <path>`의 경로를 루트로 삼지
+/// 않는다. 그 자리가 실제 디렉터리가 아니면 commit을 추정하지 않는다. `compare`는
+/// 루트가 둘이라 어느 한쪽의 HEAD를 실행의 commit으로 적지 않는다.
+String? _ledgerPackageRoot(List<String> arguments, String? parsedRoot) {
+  if (arguments.firstOrNull == 'compare') return null;
+  final candidate = parsedRoot ?? _lastPositional(arguments.skip(1).toList());
+  if (candidate == null || candidate.startsWith('-')) return null;
   try {
     return Directory(candidate).existsSync() ? candidate : null;
   } on FileSystemException {
@@ -660,10 +686,30 @@ String? _ledgerPackageRoot(List<String> arguments) {
   }
 }
 
+/// 옵션도 옵션의 값도 아닌 마지막 인자다. [_ledgerInputs]와 같은 기준으로
+/// 옵션의 값을 가린다.
+String? _lastPositional(List<String> arguments) {
+  String? last;
+  for (var index = 0; index < arguments.length; index++) {
+    final token = arguments[index];
+    if (!token.startsWith('-')) {
+      last = token;
+    } else if (token.startsWith('--') &&
+        !token.contains('=') &&
+        !_ledgerSwitches.contains(token.substring(2)) &&
+        index + 1 < arguments.length &&
+        !arguments[index + 1].startsWith('-')) {
+      index++;
+    }
+  }
+  return last;
+}
+
 /// 실행 하나를 원장에 붙인다. 실패해도 분석 결과를 뒤집지 않는다.
 Future<void> _recordRun(
   String directory,
   List<String> arguments,
+  String? parsedRoot,
   int exitCode,
   List<String> failedItems,
   DateTime Function() now,
@@ -675,12 +721,19 @@ Future<void> _recordRun(
     toolVersion: toolVersion,
     command: command,
     exitCode: exitCode,
-    commit: await _observeCommit(_ledgerPackageRoot(arguments)),
+    commit: await _observeCommit(_ledgerPackageRoot(arguments, parsedRoot)),
     inputs: _ledgerInputs(arguments.skip(1).toList()),
     failedItems: List<String>.unmodifiable(failedItems),
   );
   try {
-    await ResultLedger(directory).append(entry);
+    final written = await ResultLedger(directory).append(entry);
+    if (written.failedItemsOmitted > 0) {
+      error.writeln(
+        'Ledger entry shortened: ${written.failedItemsOmitted} of '
+        '${failedItems.length} failed item ID(s) were left out to keep the '
+        'line within 1 MiB (failedItemsOmitted).',
+      );
+    }
   } on Object {
     // 경로를 반향하지 않는다.
     error.writeln(
@@ -780,6 +833,7 @@ Future<int> _runAffected(
   }
   final reference = positional[0];
   final rootPath = positional[1];
+  _noteParsedRoot(rootPath);
   try {
     // 인덱싱을 먼저 시도해 패키지 루트 부재를 Git 실패로 오귀인하지 않는다
     // (dead --since와 같은 순서).
@@ -940,6 +994,7 @@ Future<int> _runImpact(
       failOn = value;
     } else if (!argument.startsWith('-') && rootPath == null) {
       rootPath = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -1336,6 +1391,7 @@ Future<int> _runCycles(
       explainId = arguments[index];
     } else if (!argument.startsWith('-') && root == null) {
       root = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -1440,6 +1496,7 @@ Future<int> _runRules(
       explainId = arguments[index];
     } else if (!argument.startsWith('-') && root == null) {
       root = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -1546,6 +1603,7 @@ Future<int> _runMetrics(
       formatName = arguments[index];
     } else if (!argument.startsWith('-') && root == null) {
       root = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -1784,6 +1842,7 @@ Future<int> _runQuery(
           (positional.length == 5 && positional[2] == '--baseline'))) {
     batchPath = positional[1];
     rootPath = positional.last;
+    _noteParsedRoot(rootPath);
     if (rootPath.startsWith('-')) {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -1821,6 +1880,7 @@ Future<int> _runQuery(
       !positional[1].startsWith('-')) {
     requests = [positional[0]];
     rootPath = positional[1];
+    _noteParsedRoot(rootPath);
   } else if (positional.length == 4 &&
       positional[1] == '--baseline' &&
       !positional[2].startsWith('-') &&
@@ -1828,6 +1888,7 @@ Future<int> _runQuery(
     requests = [positional[0]];
     baselinePath = positional[2];
     rootPath = positional[3];
+    _noteParsedRoot(rootPath);
   } else {
     error.write(_help);
     return ExitStatus.usage.code;
@@ -2534,6 +2595,7 @@ Future<int> _runInit(
       force = true;
     } else if (!argument.startsWith('-') && rootPath == null) {
       rootPath = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -2974,6 +3036,7 @@ Future<int> _runDead(
       closedApp = true;
     } else if (!argument.startsWith('-') && rootPath == null) {
       rootPath = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -3241,6 +3304,7 @@ Future<int> _runDeps(
       }
     } else if (!argument.startsWith('-') && rootPath == null) {
       rootPath = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -3523,6 +3587,7 @@ Future<int> _runDup(
       minTokens = value;
     } else if (!argument.startsWith('-') && rootPath == null) {
       rootPath = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -3621,6 +3686,7 @@ Future<int> _runBaseline(
     error.write(_help);
     return ExitStatus.usage.code;
   }
+  _noteParsedRoot(tail.first);
   try {
     final indexed = await indexPackage(tail.first);
     final limitations = _limitations(indexed);
@@ -3753,6 +3819,7 @@ Future<int> _runGraph(
     error.write(_help);
     return ExitStatus.usage.code;
   }
+  _noteParsedRoot(positional[2]);
   final format = positional[1];
   if (!const {'dot', 'json', 'mermaid', 'html', 'anon'}.contains(format)) {
     error.writeln(
@@ -3967,6 +4034,7 @@ Future<int> _runRuntime(
       entrypoint = arguments[index];
     } else if (!argument.startsWith('-') && rootPath == null) {
       rootPath = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -4134,6 +4202,10 @@ int _reportChangedFilesFailure(
           'time or output limit, so dartograph stopped it. Check that the '
           'repository (index lock, included configuration files, file system) '
           'responds, then retry.',
+    ChangedFilesException(refusal: AnalysisGitRefusal.outputUnreadable) =>
+      'Changed files could not be computed: reading the output of git '
+          'failed, so dartograph stopped it and discarded the partial result. '
+          'Retry.',
     ChangedFilesException(partialClone: true) =>
       'Changed files could not be computed. In a partial clone, dartograph '
           'does not let git fetch missing objects from the promisor remote; '

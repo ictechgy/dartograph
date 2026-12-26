@@ -27,9 +27,14 @@ enum AnalysisGitRefusal {
   /// 무기한 세우지 않게 한다. 부분 출력으로 성공한 척하지 않는다.
   timedOut,
 
-  /// git stdout이 [AnalysisGitLimits.stdoutLimit]을 넘어 종료시켰다. 잘린 경로
-  /// 목록을 완전한 답으로 쓰지 않는다.
+  /// git stdout이 [AnalysisGitLimits.stdoutLimit]을, 또는 stderr가
+  /// [AnalysisGitLimits.stderrLimit]을 넘어 종료시켰다. 잘린 경로 목록을 완전한
+  /// 답으로 쓰지 않는다.
   outputLimitExceeded,
+
+  /// git의 stdout이나 stderr를 읽다 오류가 났다. 그때까지 받은 바이트가 출력의
+  /// 전부인지 알 수 없으므로, 종료 코드가 0이어도 결과로 쓰지 않는다.
+  outputUnreadable,
 }
 
 /// 분석용 git 프로세스 하나의 실행 한도다.
@@ -38,14 +43,19 @@ final class AnalysisGitLimits {
   const AnalysisGitLimits({
     this.timeout = const Duration(minutes: 2),
     this.stdoutLimit = 64 * 1024 * 1024,
+    this.stderrLimit = 16 * 1024 * 1024,
     this.terminationGrace = const Duration(seconds: 2),
   });
 
   /// 프로세스 하나가 끝나기까지 기다리는 최대 시간이다.
   final Duration timeout;
 
-  /// 메모리에 모으는 stdout 바이트 상한이다. stderr는 모으지 않고 버린다.
+  /// 메모리에 모으는 stdout 바이트 상한이다.
   final int stdoutLimit;
+
+  /// 읽어서 버리는 stderr 바이트 상한이다. 모으지 않아도 상한을 둔다 — 끝없이
+  /// 경고를 쓰는 git을 제한 시간 내내 읽고 있지 않는다.
+  final int stderrLimit;
 
   /// SIGTERM 뒤 SIGKILL까지, 그리고 SIGKILL 뒤 수확까지 기다리는 시간이다.
   final Duration terminationGrace;
@@ -126,9 +136,11 @@ abstract final class AnalysisGit {
   /// git이 없으면 [ProcessException]이다.
   ///
   /// 자식 git은 [analysisGitEnvironment]만 물려받고 stdin은 바로 닫힌다.
-  /// 프로세스마다 [limits]의 제한 시간과 stdout 상한을 적용하고, 넘으면 SIGTERM
-  /// → 유예 → SIGKILL로 끝낸 뒤 [AnalysisGitRefusal.timedOut]이나
-  /// [AnalysisGitRefusal.outputLimitExceeded]로 던진다.
+  /// 프로세스마다 [limits]의 제한 시간과 stdout·stderr 상한을 적용하고, 넘으면
+  /// SIGTERM → 유예 → SIGKILL로 끝낸 뒤 [AnalysisGitRefusal.timedOut]이나
+  /// [AnalysisGitRefusal.outputLimitExceeded]로 던진다. 두 스트림 가운데 하나를
+  /// 읽다 오류가 나도 같은 방식으로 끝내고 [AnalysisGitRefusal.outputUnreadable]로
+  /// 던진다.
   static Future<AnalysisGitResult> run(
     String workingDirectory,
     List<String> arguments, {
@@ -237,12 +249,6 @@ Future<bool> _knowsNoLazyFetch(
 }
 
 /// git 프로세스 하나를 한도 안에서 실행한다.
-///
-/// `Process.run`은 종료와 두 스트림의 끝을 상한 없이 기다리고 출력을 전부
-/// 메모리에 쌓는다. 여기서는 stdin을 바로 닫고, stdout은 [limits]의 상한까지만
-/// 모으며, stderr는 읽어서 버린다(어디에도 쓰지 않는다 — 디코딩하지 않으므로
-/// 비-UTF8 stderr도 실패 계약을 빠져나가지 않는다). 제한 시간이나 상한을 넘으면
-/// 구독을 끊고 자식을 종료시킨 뒤 [AnalysisGitException]으로 던진다.
 Future<_GitOutput> _git(
   String executable,
   List<String> arguments,
@@ -254,6 +260,25 @@ Future<_GitOutput> _git(
     environment: analysisGitEnvironment(Platform.environment),
     includeParentEnvironment: false,
   );
+  final result = await superviseAnalysisGit(process, limits);
+  return (exitCode: result.exitCode, stdout: result.stdout);
+}
+
+/// 이미 시작한 git [process]를 [limits] 안에서 끝까지 지켜본다.
+///
+/// `Process.run`은 종료와 두 스트림의 끝을 상한 없이 기다리고 출력을 전부
+/// 메모리에 쌓는다. 여기서는 stdin을 바로 닫고, stdout은 [limits]의 상한까지만
+/// 모으며, stderr는 상한까지 읽어서 버린다(어디에도 쓰지 않는다 — 디코딩하지
+/// 않으므로 비-UTF8 stderr도 실패 계약을 빠져나가지 않는다). 제한 시간이나 상한을
+/// 넘거나 스트림을 읽다 오류가 나면 구독을 끊고 자식을 종료시킨 뒤
+/// [AnalysisGitException]으로 던진다 — 스트림 오류를 출력의 끝으로 받아들이면
+/// 잘린 stdout이 종료 코드 0과 함께 완전한 답이 된다.
+///
+/// 시험이 스트림 오류를 만들 수 있게 프로세스를 받는다.
+Future<({int exitCode, List<int> stdout})> superviseAnalysisGit(
+  Process process,
+  AnalysisGitLimits limits,
+) async {
   // 부모의 stdin(MCP 요청 스트림 등)을 읽으며 기다리지 않게 EOF를 준다. 이미
   // 끝난 자식의 파이프를 닫다 나는 오류는 결과와 무관하다.
   unawaited(process.stdin.close().then<void>((_) {}, onError: (Object _) {}));
@@ -265,29 +290,34 @@ Future<_GitOutput> _git(
     if (!completer.isCompleted) completer.complete();
   }
 
+  void stop(AnalysisGitRefusal refusal) {
+    if (!stopped.isCompleted) stopped.complete(refusal);
+  }
+
+  var discarded = 0;
   final stdoutSubscription = process.stdout.listen(
     (chunk) {
       if (output.length + chunk.length > limits.stdoutLimit) {
-        if (!stopped.isCompleted) {
-          stopped.complete(AnalysisGitRefusal.outputLimitExceeded);
-        }
-        return;
+        return stop(AnalysisGitRefusal.outputLimitExceeded);
       }
       output.add(chunk);
     },
     onDone: () => finish(stdoutDone),
-    onError: (Object _) => finish(stdoutDone),
+    onError: (Object _) => stop(AnalysisGitRefusal.outputUnreadable),
     cancelOnError: true,
   );
   final stderrSubscription = process.stderr.listen(
-    (_) {},
+    (chunk) {
+      discarded += chunk.length;
+      if (discarded > limits.stderrLimit) {
+        stop(AnalysisGitRefusal.outputLimitExceeded);
+      }
+    },
     onDone: () => finish(stderrDone),
-    onError: (Object _) => finish(stderrDone),
+    onError: (Object _) => stop(AnalysisGitRefusal.outputUnreadable),
     cancelOnError: true,
   );
-  final timer = Timer(limits.timeout, () {
-    if (!stopped.isCompleted) stopped.complete(AnalysisGitRefusal.timedOut);
-  });
+  final timer = Timer(limits.timeout, () => stop(AnalysisGitRefusal.timedOut));
   final finished = Future.wait<Object?>([
     process.exitCode,
     stdoutDone.future,

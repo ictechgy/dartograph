@@ -1034,10 +1034,12 @@ final class _InvalidToolArguments implements Exception {
 /// 없는 키, 선언과 다른 JSON 타입, `minimum`보다 작은 정수, 문자열이 아닌 배열
 /// 항목은 실행 전에 [_InvalidToolArguments]로 거부한다.
 ///
-/// 값이 null인 키는 주지 않은 것으로 본다. 불리언 자리의 문자열 `'true'`·
-/// `'false'`는 프롬프트 인자 해석과 같은 기준으로 받아 불리언으로 바꾼다. 값의
-/// 의미(빈 문자열, 열거 값, 인자 조합, 경로 경계)는 도구별 검사가 지금처럼 도구
-/// 결과의 인자 오류로 답한다.
+/// 불리언은 선언한 타입 그대로만 받는다 — JSON `true`·`false`다. 문자열
+/// `'true'`·`'false'`와 null은 거부한다. 불리언은 게이트(`strict`)와 범위
+/// (`workspace`)를 켜는 값이라, 바꿔 읽거나 주지 않은 것으로 보면 호출자가 켰다고
+/// 믿는 게이트가 조용히 꺼진 채 성공한다. 다른 타입에서 값이 null인 키는 주지 않은
+/// 것으로 본다. 값의 의미(빈 문자열, 열거 값, 인자 조합, 경로 경계)는 도구별
+/// 검사가 지금처럼 도구 결과의 인자 오류로 답한다.
 Map<String, Object?> _schemaCheckedArguments(
   String name,
   Map<String, Object?> arguments,
@@ -1057,16 +1059,15 @@ Map<String, Object?> _schemaCheckedArguments(
   final checked = <String, Object?>{};
   for (final entry in arguments.entries) {
     final value = entry.value;
-    if (value == null) {
+    final property = properties[entry.key]! as Map<String, Object?>;
+    if (value == null && property['type'] != 'boolean') {
       // 키는 남긴다 — null을 따로 거부하는 도구별 검사가 그대로 본다.
       checked[entry.key] = null;
       continue;
     }
-    final property = properties[entry.key]! as Map<String, Object?>;
     checked[entry.key] = switch (property['type']) {
       'string' when value is String => value,
       'boolean' when value is bool => value,
-      'boolean' when value == 'true' || value == 'false' => value == 'true',
       'integer' when value is int => _withinMinimum(entry.key, value, property),
       'array' when value is List && value.every((item) => item is String) =>
         value,
@@ -1412,9 +1413,9 @@ Future<Map<String, Object?>> _verifyTool({
   final args = <String>[command];
   if (arguments['strict'] == true) args.add('--strict');
   // closed-app은 dead의 전제를 바꾸는 플래그다 — 다른 명령에 붙이면 호출
-  // 의도가 없는데 조용히 무시되므로 오류로 답한다. 'true' 문자열도 불리언과
-  // 같이 해석한다(_deadPrompt의 인자 해석과 같은 기준).
-  if (arguments['closedApp'] == true || arguments['closedApp'] == 'true') {
+  // 의도가 없는데 조용히 무시되므로 오류로 답한다. 불리언이 아닌 값은
+  // inputSchema 검사가 실행 전에 거부했다.
+  if (arguments['closedApp'] == true) {
     if (command != 'dead') {
       return _toolError('closedApp is only valid for command dead');
     }
@@ -1681,19 +1682,19 @@ Future<Map<String, Object?>> _exploreTool({
 
 /// `workspace` 인자를 검사해 참이면 `--workspace`를 인자 목록에 붙인다.
 ///
-/// 불리언이 아닌 값·`'true'`가 아닌 문자열은 의도 없는 옵션과 같이 오류로
-/// 답한다 — 그래프 범위를 바꾸는 플래그를 조용히 무시하지 않기 위해서다.
-/// `closedApp`과 같은 기준으로 `'true'` 문자열도 참으로 해석한다.
+/// 불리언이 아닌 값은 의도 없는 옵션과 같이 오류로 답한다 — 그래프 범위를
+/// 바꾸는 플래그를 조용히 무시하지 않기 위해서다. `tools/call`은 inputSchema
+/// 검사가 먼저 거부하므로, 여기는 그 검사를 지나지 않는 호출의 방어선이다.
 Map<String, Object?>? _appendWorkspace(
   List<String> args,
   Map<String, Object?> arguments,
 ) {
   final workspace = arguments['workspace'];
-  if (workspace == true || workspace == 'true') {
+  if (workspace == true) {
     args.add('--workspace');
     return null;
   }
-  if (workspace != null && workspace != false && workspace != 'false') {
+  if (workspace != null && workspace != false) {
     return _toolError('workspace must be a boolean');
   }
   return null;

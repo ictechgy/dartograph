@@ -145,6 +145,44 @@ void main() {
     skip: Platform.isWindows ? 'the fixture plants POSIX sh scripts' : false,
   );
 
+  test(
+    '--record reads the commit of the package root wherever the root is written',
+    () async {
+      final repository = await createHostileRepository(
+        Directory(p.join(workspace.path, 'ordered'))..createSync(),
+        HostileGitSetting.committedAttributes,
+      );
+      final baseline = Directory(p.join(repository.root, 'baselines'))
+        ..createSync();
+      for (final arguments in [
+        // 루트 뒤에 옵션과 그 값이 온다 — 마지막 토큰은 루트가 아니다.
+        ['dead', repository.root, '--format', 'json'],
+        ['deps', repository.root, '--format', 'json'],
+        ['cycles', repository.root, '--strict'],
+        // 파서가 루트에 닿기 전에 끝난다(사용법 오류). 옵션의 값인 디렉터리는
+        // 루트가 아니다.
+        ['dead', '--bogus', '--baseline', baseline.path],
+      ]) {
+        await _run([
+          arguments.first,
+          ...arguments.skip(1),
+          '--record',
+          ledgerDirectory,
+        ]);
+      }
+
+      final lines = File(
+        p.join(ledgerDirectory, 'ledger.jsonl'),
+      ).readAsLinesSync();
+      expect(
+        [for (final line in lines) (jsonDecode(line) as Map)['commit']],
+        [repository.head, repository.head, repository.head, null],
+      );
+      expect(repository.commandRan, isFalse);
+    },
+    skip: Platform.isWindows ? 'the fixture plants POSIX sh scripts' : false,
+  );
+
   test('history text lists the recorded command', () async {
     await _run(['cycles', '--record', ledgerDirectory, root.path]);
     final history = await _run(['history', '--ledger', ledgerDirectory]);
