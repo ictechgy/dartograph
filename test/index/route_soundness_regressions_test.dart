@@ -210,6 +210,196 @@ Future<void> run() async {
       expect(fact['methodDynamic'], isTrue);
     });
 
+    test(
+      'a write through a new for-in variable drops the base and verb',
+      () async {
+        final result = await scan({
+          'lib/a.dart': '''
+import 'package:dio/dio.dart';
+
+Future<void> run() async {
+  final d = Dio(BaseOptions(baseUrl: 'https://old.example.test/v1'));
+  for (final e in [d]) {
+    e.options.baseUrl = 'https://new.example.test/v2';
+    e.options.method = 'POST';
+  }
+  await d.request('/orders');
+}
+
+Future<void> byPattern() async {
+  final d = Dio(BaseOptions(baseUrl: 'https://old.example.test/v1'));
+  for (final (e, _) in [(d, 1)]) {
+    e.options.baseUrl = 'https://new.example.test/v2';
+  }
+  await d.get('/orders');
+}
+''',
+        });
+        for (final symbol in ['run', 'byPattern']) {
+          expectUnknownBase(factIn(result, symbol), '/orders');
+        }
+        expect(factIn(result, 'run')['method'], isNull);
+        expect(factIn(result, 'run')['methodDynamic'], isTrue);
+      },
+    );
+
+    test('a write through a dynamic receiver drops the literal base', () async {
+      final result = await scan({
+        'lib/a.dart': '''
+import 'package:dio/dio.dart';
+
+Future<void> run() async {
+  final d = Dio(BaseOptions(baseUrl: 'https://old.example.test/v1'));
+  for (final dynamic e in <Object>[d]) {
+    e.options.baseUrl = 'https://new.example.test/v2';
+  }
+  await d.get('/orders');
+}
+''',
+      });
+      expectUnknownBase(factIn(result, 'run'), '/orders');
+    });
+
+    test(
+      'a dio written only through its own variable keeps the rest',
+      () async {
+        final result = await scan({
+          'lib/a.dart': '''
+import 'package:dio/dio.dart';
+
+final kept = Dio(BaseOptions(baseUrl: 'https://kept.example.test/v1'));
+
+Future<void> own() async {
+  final d = Dio(BaseOptions(baseUrl: 'https://old.example.test/v1'));
+  d.options.baseUrl = 'https://new.example.test/v2';
+  await d.get('/orders');
+}
+
+Future<void> other() => kept.get('/items');
+''',
+        });
+        expectUnknownBase(factIn(result, 'own'), '/orders');
+        // 자기 객체를 혼자 가진 변수의 쓰기는 다른 dio를 건드리지 않는다.
+        final other = factIn(result, 'other');
+        expect(other['channel'], '/v1/items');
+        expect(other['authority'], 'kept.example.test');
+      },
+    );
+
+    test(
+      'a dio field replaced by a mixin or inherited getter is not proven',
+      () async {
+        final result = await scan({
+          'lib/a.dart': '''
+import 'package:dio/dio.dart';
+
+class BaseApi {
+  final Dio dio = Dio(BaseOptions(baseUrl: 'https://old.example.test/v1'));
+  Future<void> load() => dio.get('/items');
+}
+
+mixin Replacement {
+  Dio get dio => Dio(BaseOptions(baseUrl: 'https://new.example.test/v2'));
+}
+
+class RealApi extends BaseApi with Replacement {}
+
+class Config {
+  final Dio client = Dio(BaseOptions(baseUrl: 'https://old.example.test/v1'));
+}
+
+class Other {
+  Dio get client => Dio(BaseOptions(baseUrl: 'https://new.example.test/v2'));
+}
+
+class Actual extends Other implements Config {}
+
+Future<void> viaInterface(Config config) => config.client.get('/items');
+
+class AliasBase {
+  final Dio http = Dio(BaseOptions(baseUrl: 'https://old.example.test/v1'));
+  Future<void> load() => http.get('/items');
+}
+
+mixin AliasReplacement {
+  Dio get http => Dio(BaseOptions(baseUrl: 'https://new.example.test/v2'));
+}
+
+class AliasApi = AliasBase with AliasReplacement;
+
+class Plain {
+  final Dio dio = Dio(BaseOptions(baseUrl: 'https://plain.example.test/v1'));
+  Future<void> load() => dio.get('/items');
+}
+
+class PlainChild extends Plain {}
+''',
+        });
+        for (final symbol in [
+          'BaseApi.load',
+          'viaInterface',
+          'AliasBase.load',
+        ]) {
+          expectUnknownBase(factIn(result, symbol), '/items');
+        }
+        // 재정의하지 않는 하위 타입은 필드를 그대로 물려받는다.
+        final plain = factIn(result, 'Plain.load');
+        expect(plain['channel'], '/v1/items');
+        expect(plain['authority'], 'plain.example.test');
+      },
+    );
+
+    test(
+      'an override in an excluded test does not change product facts',
+      () async {
+        const files = {
+          'lib/api.dart': '''
+import 'package:dio/dio.dart';
+
+class Api {
+  final Dio dio = Dio(BaseOptions(baseUrl: 'https://prod.example.test/v1'));
+  Future<void> load() => dio.get('/items');
+}
+''',
+          'test/fake_test.dart': '''
+import 'package:app/api.dart';
+import 'package:dio/dio.dart';
+
+class FakeApi extends Api {
+  @override
+  Dio get dio => Dio(BaseOptions(baseUrl: 'https://fake.example.test'));
+}
+
+void main() {}
+''',
+        };
+        final product = factIn(await scan(files), 'Api.load');
+        expect(product['channel'], '/v1/items');
+        expect(product['authority'], 'prod.example.test');
+        // 테스트를 포함하면 Fake도 같은 프로그램의 일부다.
+        final included = factIn(
+          await scan(files, includeTests: true),
+          'Api.load',
+        );
+        expectUnknownBase(included, '/items');
+      },
+    );
+
+    test('a value after a base URL with a query claims no path', () async {
+      final result = await scan({
+        'lib/a.dart': r'''
+import 'package:dio/dio.dart';
+
+Future<void> run(String p) =>
+    Dio(BaseOptions(baseUrl: 'https://h.example.test/v1?q=')).get('$p/items');
+''',
+      });
+      final fact = factIn(result, 'run');
+      expect(fact['dynamic'], isTrue);
+      expect(fact['channel'], isNull);
+      expect(fact.containsKey('authority'), isFalse);
+    });
+
     test('a write through a helper parameter drops the literal base', () async {
       final result = await scan({
         'lib/a.dart': '''

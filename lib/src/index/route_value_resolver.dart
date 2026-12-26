@@ -49,8 +49,11 @@ final class ValueDeclarations {
   /// 인스턴스 필드는 암묵적 getter라 하위 타입이 재정의할 수 있다 — 분석한 유닛
   /// 안에 같은 이름을 재정의하는 멤버가 있으면 초기식을 믿지 않는다. 모든 유닛을
   /// 모은 뒤에 [initializerOf]를 불러야 한다.
-  void collect(CompilationUnit unit) =>
-      unit.accept(_DeclarationCollector(this));
+  ///
+  /// [overrides]가 거짓이면 이 유닛의 타입이 하는 재정의는 적지 않는다(출력에서
+  /// 뺀 테스트 유닛). 값 선언은 제품 코드가 참조할 수 있어 그대로 모은다.
+  void collect(CompilationUnit unit, {bool overrides = true}) =>
+      unit.accept(_DeclarationCollector(this, overrides: overrides));
 
   /// 증명된 초기식이다.
   Expression? initializerOf(Element element) =>
@@ -58,9 +61,12 @@ final class ValueDeclarations {
 }
 
 final class _DeclarationCollector extends RecursiveAstVisitor<void> {
-  _DeclarationCollector(this.target);
+  _DeclarationCollector(this.target, {required this.overrides});
 
   final ValueDeclarations target;
+
+  /// 이 유닛의 타입 선언에서 재정의를 적는지다.
+  final bool overrides;
 
   @override
   void visitVariableDeclaration(VariableDeclaration node) {
@@ -95,23 +101,55 @@ final class _DeclarationCollector extends RecursiveAstVisitor<void> {
     super.visitEnumDeclaration(node);
   }
 
-  /// [type]이 선언한 getter·필드가 가리는 상위 타입의 인스턴스 필드를 적는다.
+  /// `class RealApi = BaseApi with Replacement;`도 타입 선언이다.
+  @override
+  void visitClassTypeAlias(ClassTypeAlias node) {
+    _recordOverrides(node.declaredFragment?.element);
+    super.visitClassTypeAlias(node);
+  }
+
+  /// [type]에서 상위 타입의 인스턴스 필드를 대신하는 getter·필드를 적는다.
+  ///
+  /// 두 가지를 본다. 하나는 [type]이 직접 선언한 getter·필드가 가리는 상위
+  /// 필드다. 다른 하나는 [type]이 본문에 아무것도 선언하지 않아도 물려받은 구현이
+  /// 달라지는 경우다 — `class RealApi extends BaseApi with Replacement {}`에서는
+  /// mixin의 getter가 `BaseApi`의 필드를 대신하고, `class Actual extends Other
+  /// implements Config {}`에서는 `Other`의 getter가 `Config`의 필드 자리를
+  /// 채운다. analyzer가 고른 구체 구현([InterfaceElement.inheritedConcreteMembers])
+  /// 이 그 필드의 getter가 아니면 필드 초기식은 이 타입의 값이 아니다.
   void _recordOverrides(InterfaceElement? type) {
-    if (type == null) return;
+    if (type == null || !overrides) return;
     final names = <String>{
       for (final getter in type.getters)
         if (!getter.isStatic) ?getter.name,
       for (final field in type.fields)
         if (!field.isStatic) ?field.name,
     };
-    if (names.isEmpty) return;
+    Map<Name, ExecutableElement> concrete;
+    try {
+      concrete = type.inheritedConcreteMembers;
+    } on Object {
+      // 오류가 있는 계층(순환 상속 등)에서는 물려받은 구현을 알 수 없다.
+      concrete = const {};
+    }
     for (final supertype in type.allSupertypes) {
       final owner = supertype.element;
-      for (final name in names) {
+      for (final field in owner.fields) {
+        final name = field.name;
+        if (field.isStatic || name == null) continue;
         // 다른 라이브러리의 private 이름은 재정의가 아니라 별개 멤버다.
-        if (name.startsWith('_') && owner.library != type.library) continue;
-        final field = owner.getField(name);
-        if (field != null && !field.isStatic) target._overridden.add(field);
+        final private = name.startsWith('_');
+        if (names.contains(name)) {
+          if (!private || owner.library == type.library) {
+            target._overridden.add(field);
+          }
+          continue;
+        }
+        final inherited = concrete[Name.forLibrary(owner.library, name)];
+        final getter = inherited?.baseElement;
+        if (getter is GetterElement && getter.variable != field) {
+          target._overridden.add(field);
+        }
       }
     }
   }

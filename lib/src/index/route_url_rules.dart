@@ -381,11 +381,14 @@ _Located? _locateDio(List<UrlPart> parts, DioBase? base) {
   if (first is LiteralUrlPart && RegExp(r'^https?:').hasMatch(first.text)) {
     return _locateAbsolute(parts, dots: true);
   }
+  // query·fragment로 끝나는 base 뒤에서는 요청 경로가 경로가 되지 못한다. 앞머리
+  // 값이 절대 URL이 아니면 값 뒤 `/` 꼬리도 query의 일부다
+  // (`https://h/v1?q=` + `x/items`).
+  if (base != null && base.swallowsPath) return null;
   // 경로 앞머리가 값이면 base를 알아도 그 값이 절대 URL·여러 세그먼트일 수
   // 있다. 값 뒤 `/` 리터럴의 꼬리만 증명된다.
   if (first is! LiteralUrlPart) return _dioAfterValue(parts);
   if (base != null) {
-    if (base.swallowsPath) return null;
     // 경로 없는 base(`https://h`) 뒤 상대 경로는 host에 붙는다(`https://husers`).
     final hostJoin = base.path.isEmpty && !first.text.startsWith('/');
     return hostJoin ? null : _dioWithBase(parts, base);

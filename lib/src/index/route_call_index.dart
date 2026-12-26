@@ -139,6 +139,12 @@ final class _RouteScan {
   /// 쓰기는 어느 객체를 바꾸는지 모른다.
   final dioShared = <Element>{};
 
+  /// 새 `Dio(…)`·`BaseOptions(…)` 생성식이 담기는 것을 본 변수다. 여기에 있고
+  /// [dioShared]에 없는 변수만 자기 객체를 혼자 가진다고 증명된다 — 값이 어디서
+  /// 오는지 보지 못한 변수(새 for-in 변수, 다른 패키지의 필드 등)는 증명되지
+  /// 않은 쪽이다.
+  final dioOwned = <Element>{};
+
   /// 누구의 것인지 모르는 dio 설정 쓰기가 있었다 — 모든 리터럴 base를 버린다.
   var dioGlobalUnknown = false;
 
@@ -161,16 +167,27 @@ final class _RouteScan {
   /// 참조할 수 있어 모든 유닛에서 모은다.
   void prepare(List<ResolvedUnitResult> units) {
     for (final unit in units) {
-      declarations.collect(unit.unit);
+      // 출력에서 뺀 테스트의 Fake 하위 타입이 제품 필드를 재정의한다고 제품
+      // 호출의 base를 버리면 안 된다 — 재정의도 쓰기와 같은 범위에서만 모은다.
+      declarations.collect(
+        unit.unit,
+        overrides: includeTests || !_isTestUnit(unit.path),
+      );
     }
     for (final unit in units) {
       if (_isGenerated(unit.path)) continue;
       if (!includeTests && _isTestUnit(unit.path)) continue;
       unit.unit.accept(_Prepass(this));
     }
-    // 별칭·주입받은 변수를 거친 쓰기는 누구의 것인지 모른다 — 모든 리터럴
-    // base를 버린다.
-    if (dioConfigWritten.any(dioShared.contains)) dioGlobalUnknown = true;
+    // 자기 객체를 혼자 가진다고 증명된 변수를 거친 쓰기만 그 변수 하나를
+    // 무효화한다. 별칭·주입받은 변수·값의 출처를 보지 못한 변수를 거친 쓰기는
+    // 누구의 것인지 모른다 — 모든 리터럴 base를 버린다.
+    if (dioConfigWritten.any(
+      (variable) =>
+          dioShared.contains(variable) || !dioOwned.contains(variable),
+    )) {
+      dioGlobalUnknown = true;
+    }
   }
 
   bool _isTestUnit(String path) {
@@ -452,6 +469,13 @@ final class _Prepass extends RecursiveAstVisitor<void> {
       scan.rewrites.update(name, (n) => n + 1, ifAbsent: () => 1);
       return;
     }
+    // dynamic 수신 객체의 `baseUrl`·`method` 쓰기는 dio 설정일 수 있다 — 어느
+    // 객체인지 모른다.
+    if ((name == 'baseUrl' || name == 'method') &&
+        target.staticType is DynamicType) {
+      scan.dioGlobalUnknown = true;
+      return;
+    }
     final isBase = hasPackageSupertype(
       type is InterfaceElement ? type : null,
       'dio',
@@ -506,6 +530,8 @@ final class _Prepass extends RecursiveAstVisitor<void> {
     }
     if (value == null || !_isFreshCreation(value)) {
       scan.dioShared.add(variable);
+    } else {
+      scan.dioOwned.add(variable);
     }
   }
 
@@ -553,6 +579,13 @@ final class _Prepass extends RecursiveAstVisitor<void> {
   void visitForEachPartsWithIdentifier(ForEachPartsWithIdentifier node) {
     _define(_variableOf(node.identifier.element), null);
     super.visitForEachPartsWithIdentifier(node);
+  }
+
+  /// `for (final e in [dio])`의 새 루프 변수는 컬렉션 원소의 별칭이다.
+  @override
+  void visitDeclaredIdentifier(DeclaredIdentifier node) {
+    _define(node.declaredFragment?.element, null);
+    super.visitDeclaredIdentifier(node);
   }
 
   @override
