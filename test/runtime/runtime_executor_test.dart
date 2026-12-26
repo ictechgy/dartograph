@@ -72,6 +72,27 @@ void main() {
     expect(execution.exitCode, isNot(0));
   });
 
+  test('stdin을 읽는 진입점은 EOF를 받아 바로 끝난다', () async {
+    // 자식의 stdin 파이프를 열어 두면 EOF가 오지 않아 제한 시간까지 멈춘다.
+    final entrypoint = script(
+      'probe_stdin.dart',
+      "import 'dart:io';\n"
+          'void main() {\n'
+          '  final line = stdin.readLineSync();\n'
+          "  stderr.writeln(line == null ? 'eof' : 'line');\n"
+          '}\n',
+    );
+
+    final execution = await execute(
+      entrypoint,
+      timeout: const Duration(seconds: 30),
+    );
+
+    expect(execution.timedOut, isFalse);
+    expect(execution.exitCode, 0);
+    expect(execution.stderrSummary.trim(), 'eof');
+  });
+
   test('파이프를 소진해 자식이 출력에 막히지 않는다', () async {
     // stdout을 읽지 않으면 자식이 파이프 버퍼에서 멈춘다. 소진하지 않는 구현은
     // 이 테스트에서 제한 시간을 넘긴다.

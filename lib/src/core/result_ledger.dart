@@ -1,7 +1,14 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
+
+import 'config_source.dart';
+
+/// 원장 한 줄의 바이트 상한이다. 정상 항목은 실패 항목 ID 목록을 담아도 이보다
+/// 훨씬 작다. 개행 없는 거대한 파일이 한 줄 버퍼로 메모리를 채우지 않게 한다.
+const ledgerLineLimit = 1024 * 1024;
 
 /// 검증 원장 한 줄이다. 한 번 쓰인 줄은 다시 쓰지 않는다.
 ///
@@ -169,35 +176,74 @@ final class ResultLedger {
   ///
   /// 빈 줄은 건너뛴 줄로 세지 않는다. 파싱 실패 줄만
   /// [LedgerReadResult.skippedLines]에 들어간다 — 잘린 마지막 줄이 대표적이다.
+  /// 줄은 바이트에서 개행으로 먼저 자른 뒤 줄마다 디코드한다. 그래야 다중 바이트
+  /// UTF-8 문자 중간에서 잘린 줄이나 [ledgerLineLimit]을 넘는 줄이 그 줄 하나의
+  /// 손상으로 남고 읽기 전체를 실패시키지 않는다.
+  ///
+  /// 원장 자리에 정규 파일이 아닌 것(FIFO·장치)이 있으면 열기 전에
+  /// [NonRegularFileException]으로 실패한다.
   Future<LedgerReadResult> read({String? commit}) async {
-    if (!file.existsSync()) {
+    if (!await regularFileExists(file)) {
       return const LedgerReadResult(entries: [], skippedLines: 0);
     }
     final entries = <LedgerEntry>[];
     var skipped = 0;
-    // 원장은 append-only로 무한정 자란다 — 전체를 한 리스트로 올리지 않고
-    // 줄 단위로 흘려보낸다.
-    await for (final line
-        in file
-            .openRead()
-            .transform(utf8.decoder)
-            .transform(const LineSplitter())) {
-      final trimmed = line.trim();
-      if (trimmed.isEmpty) continue;
-      Object? decoded;
+    void consume(List<int> bytes) {
+      final String line;
       try {
-        decoded = jsonDecode(trimmed);
+        line = utf8.decode(bytes).trim();
       } on FormatException {
         skipped++;
-        continue;
+        return;
+      }
+      if (line.isEmpty) return;
+      Object? decoded;
+      try {
+        decoded = jsonDecode(line);
+      } on FormatException {
+        skipped++;
+        return;
       }
       final entry = LedgerEntry.fromJson(decoded);
       if (entry == null) {
         skipped++;
-        continue;
+        return;
       }
-      if (commit != null && entry.commit != commit) continue;
+      if (commit != null && entry.commit != commit) return;
       entries.add(entry);
+    }
+
+    // 원장은 append-only로 무한정 자란다 — 전체를 한 리스트로 올리지 않고
+    // 줄 단위로 흘려보낸다. 상한을 넘은 줄은 버퍼를 비우고 다음 개행까지 버린다.
+    final pending = BytesBuilder(copy: false);
+    var oversized = false;
+    await for (final chunk in file.openRead()) {
+      var start = 0;
+      while (start < chunk.length) {
+        final newline = chunk.indexOf(0x0a, start);
+        final end = newline < 0 ? chunk.length : newline;
+        if (!oversized) {
+          if (pending.length + (end - start) > ledgerLineLimit) {
+            oversized = true;
+            pending.clear();
+          } else {
+            pending.add(chunk.sublist(start, end));
+          }
+        }
+        if (newline < 0) break;
+        if (oversized) {
+          skipped++;
+          oversized = false;
+        } else {
+          consume(pending.takeBytes());
+        }
+        start = newline + 1;
+      }
+    }
+    if (oversized) {
+      skipped++;
+    } else if (pending.isNotEmpty) {
+      consume(pending.takeBytes());
     }
     return LedgerReadResult(entries: entries, skippedLines: skipped);
   }

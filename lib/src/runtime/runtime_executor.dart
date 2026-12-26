@@ -149,6 +149,10 @@ Future<RuntimeExecution> executeEntrypoint({
     workingDirectory: rootPath,
     environment: environment,
   );
+  // 자식의 stdin 파이프를 바로 닫아 EOF를 준다. 열어 두면 stdin을 읽는 진입점이
+  // 제한 시간까지 멈춰 정상 프로그램이 실행 실패로 기록된다. 이미 끝난 자식의
+  // 파이프를 닫다 나는 오류는 결과와 무관하다.
+  unawaited(process.stdin.close().then<void>((_) {}, onError: (Object _) {}));
   final stdoutDone = Completer<void>();
   final stderrDone = Completer<void>();
   final bytes = <int>[];
