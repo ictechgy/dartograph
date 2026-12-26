@@ -544,7 +544,7 @@ final class _SchemaFileScanner {
     if (parsed.errors.isNotEmpty) counts.parseErrorFiles++;
     final imported = _importedPackages(parsed.unit);
     _countObservedPackages(imported);
-    final bindings = _StringBindings.collect(parsed.unit);
+    final bindings = _StringBindings();
     final gated = _GatedVisitor(
       this,
       _Surfaces(imported, context.dependencies),
@@ -650,71 +650,188 @@ String? _packageName(String? uri) {
   return slash < 0 ? null : uri.substring('package:'.length, slash);
 }
 
-/// `const sql = '…'`·`final table = 'users'` — 파일 수준의 한 단계 상수 해석이다.
+/// `const sql = '…'`·`final table = 'users'` — 한 단계 상수 해석이다.
 ///
-/// 같은 이름이 다른 값으로 다시 묶이면 어느 쪽도 믿지 않는다 — 잘못된 관계명을
-/// 싣는 오귀속보다 사용 지점의 동적 근거가 낫다.
-final class _StringBindings extends RecursiveAstVisitor<void> {
-  final values = <String, String>{};
+/// 이름을 파일 전역 표로 찾지 않고 사용 지점의 어휘 범위를 안쪽부터 따라가며
+/// 찾는다. 가장 가까운 선언이 `const`·`final` 문자열 리터럴 변수일 때만 값을
+/// 돌려준다 — 매개변수·catch 변수·패턴 변수·getter·메서드·다른 초기식이 그 이름을
+/// 가리면 값을 모른다. 다른 클래스의 필드나 다른 함수의 지역 상수는 범위 밖이라
+/// 보이지 않는다. 파일에 선언이 없는 이름(import·상속)은 풀지 않는다 — 잘못된
+/// 관계명을 싣는 오귀속보다 사용 지점의 동적 근거가 낫다.
+final class _StringBindings {
+  /// 범위 노드별 선언표다. 값이 null인 이름은 값을 모르는 선언이다.
+  final _scopes = Map<AstNode, Map<String, StringLiteral?>>.identity();
 
-  /// 바인딩 이름별 선언 리터럴 — 게이트 호출이 이름으로 쓰면 원시 리터럴
-  /// 패스가 선언 자리에서 같은 SQL을 다시 사실로 만들지 않게 억제한다.
-  final literals = <String, List<StringLiteral>>{};
-  final _poisoned = <String>{};
-
-  static _StringBindings collect(CompilationUnit unit) {
-    final bindings = _StringBindings();
-    unit.accept(bindings);
-    return bindings;
+  /// [use]가 가리키는 상수의 값과 선언 리터럴이다.
+  ({String value, StringLiteral literal})? resolve(SimpleIdentifier use) {
+    final name = use.name;
+    for (AstNode? scope = use.parent; scope != null; scope = scope.parent) {
+      final declared = _scopes[scope] ??= _declarations(scope);
+      if (!declared.containsKey(name)) continue;
+      final literal = declared[name];
+      final value = literal?.stringValue;
+      if (literal == null || value == null) return null;
+      // 지역 변수는 선언 뒤에서만 읽을 수 있다.
+      final local = scope is! CompilationUnit && !_isTypeDeclaration(scope);
+      if (local && literal.offset > use.offset) return null;
+      return (value: value, literal: literal);
+    }
+    return null;
   }
 
-  /// 리터럴이 아닌 선언(파라미터·비리터럴 초기화·루프·패턴 변수)이 같은 이름을
-  /// 가지면 어느 사용이 상수를 가리키는지 어휘 범위 없이 알 수 없다 — 귀속을 끊는다.
-  void _poison(String? name) {
-    if (name == null) return;
-    values.remove(name);
-    _poisoned.add(name);
+  static bool _isTypeDeclaration(AstNode node) =>
+      node is ClassDeclaration ||
+      node is MixinDeclaration ||
+      node is EnumDeclaration ||
+      node is ExtensionDeclaration ||
+      node is ExtensionTypeDeclaration;
+
+  /// [scope]가 직접 선언하는 이름이다. 범위를 만들지 않는 노드는 빈 표다.
+  Map<String, StringLiteral?> _declarations(AstNode scope) {
+    final names = <String, StringLiteral?>{};
+    void opaque(String? name) {
+      if (name != null) names[name] = null;
+    }
+
+    void variables(VariableDeclarationList list) {
+      for (final variable in list.variables) {
+        final name = variable.name.lexeme;
+        final initializer = variable.initializer;
+        final fixed = list.isConst || list.isFinal;
+        // 같은 범위의 두 번째 선언은 오류다 — 어느 쪽도 믿지 않는다.
+        names[name] =
+            fixed && initializer is StringLiteral && !names.containsKey(name)
+            ? initializer
+            : null;
+      }
+    }
+
+    void statements(List<Statement> body) {
+      for (final statement in body) {
+        if (statement is VariableDeclarationStatement) {
+          variables(statement.variables);
+        } else if (statement is FunctionDeclarationStatement) {
+          opaque(statement.functionDeclaration.name.lexeme);
+        } else if (statement is PatternVariableDeclarationStatement) {
+          _DeclaredNames.under(statement).forEach(opaque);
+        }
+      }
+    }
+
+    void parameters(FormalParameterList? list) {
+      for (final parameter in list?.parameters ?? const <FormalParameter>[]) {
+        opaque(parameter.name?.lexeme);
+      }
+    }
+
+    switch (scope) {
+      case CompilationUnit():
+        for (final declaration in scope.declarations) {
+          if (declaration is TopLevelVariableDeclaration) {
+            variables(declaration.variables);
+          } else if (declaration is FunctionDeclaration) {
+            // 최상위 함수와 getter·setter다.
+            opaque(declaration.name.lexeme);
+          }
+        }
+      case Block():
+        statements(scope.statements);
+      case SwitchPatternCase():
+        _DeclaredNames.under(scope.guardedPattern).forEach(opaque);
+        statements(scope.statements);
+      case SwitchMember():
+        statements(scope.statements);
+      case SwitchExpressionCase():
+        _DeclaredNames.under(scope.guardedPattern).forEach(opaque);
+      case IfStatement():
+        final clause = scope.caseClause;
+        if (clause != null) _DeclaredNames.under(clause).forEach(opaque);
+      case IfElement():
+        final clause = scope.caseClause;
+        if (clause != null) _DeclaredNames.under(clause).forEach(opaque);
+      case ForStatement():
+        _DeclaredNames.under(scope.forLoopParts).forEach(opaque);
+      case ForElement():
+        _DeclaredNames.under(scope.forLoopParts).forEach(opaque);
+      case CatchClause():
+        opaque(scope.exceptionParameter?.name.lexeme);
+        opaque(scope.stackTraceParameter?.name.lexeme);
+      case FunctionExpression():
+        parameters(scope.parameters);
+      case MethodDeclaration():
+        parameters(scope.parameters);
+      case ConstructorDeclaration():
+        parameters(scope.parameters);
+      default:
+        if (_isTypeDeclaration(scope)) {
+          final members = _MemberNames();
+          scope.visitChildren(members);
+          members.opaque.forEach(opaque);
+          members.fields.forEach(variables);
+        }
+    }
+    return names;
+  }
+}
+
+/// 노드 아래에서 선언되는 변수 이름(지역 변수·루프 변수·패턴 변수)이다.
+final class _DeclaredNames extends RecursiveAstVisitor<void> {
+  final names = <String>{};
+
+  static Set<String> under(AstNode node) {
+    final collector = _DeclaredNames();
+    node.accept(collector);
+    return collector.names;
   }
 
   @override
-  void visitFormalParameterList(FormalParameterList node) {
-    for (final parameter in node.parameters) {
-      _poison(parameter.name?.lexeme);
-    }
-    super.visitFormalParameterList(node);
+  void visitVariableDeclaration(VariableDeclaration node) {
+    names.add(node.name.lexeme);
+    super.visitVariableDeclaration(node);
   }
 
   @override
   void visitDeclaredIdentifier(DeclaredIdentifier node) {
-    _poison(node.name.lexeme);
+    names.add(node.name.lexeme);
     super.visitDeclaredIdentifier(node);
   }
 
   @override
   void visitDeclaredVariablePattern(DeclaredVariablePattern node) {
-    _poison(node.name.lexeme);
+    names.add(node.name.lexeme);
     super.visitDeclaredVariablePattern(node);
   }
+}
+
+/// 타입 선언이 직접 선언하는 멤버 이름이다. 멤버 본문으로는 내려가지 않는다.
+final class _MemberNames extends RecursiveAstVisitor<void> {
+  /// 값을 모르는 멤버(메서드·getter·setter·enum 상수·대표 필드)다.
+  final opaque = <String>{};
+
+  /// 필드 선언이다.
+  final fields = <VariableDeclarationList>[];
 
   @override
-  void visitVariableDeclaration(VariableDeclaration node) {
-    final initializer = node.initializer;
-    final name = node.name.lexeme;
-    if ((node.isConst || node.isFinal) &&
-        initializer is StringLiteral &&
-        initializer.stringValue != null &&
-        !_poisoned.contains(name)) {
-      final value = initializer.stringValue!;
-      if (values[name] case final existing? when existing != value) {
-        _poison(name);
-      } else {
-        values[name] = value;
-        literals.putIfAbsent(name, () => []).add(initializer);
-      }
-    } else {
-      _poison(name);
+  void visitFieldDeclaration(FieldDeclaration node) => fields.add(node.fields);
+
+  @override
+  void visitMethodDeclaration(MethodDeclaration node) =>
+      opaque.add(node.name.lexeme);
+
+  @override
+  void visitConstructorDeclaration(ConstructorDeclaration node) {}
+
+  @override
+  void visitEnumConstantDeclaration(EnumConstantDeclaration node) =>
+      opaque.add(node.name.lexeme);
+
+  @override
+  void visitFormalParameterList(FormalParameterList node) {
+    // extension type의 대표 필드 같은 선언 머리의 매개변수다.
+    for (final parameter in node.parameters) {
+      final name = parameter.name?.lexeme;
+      if (name != null) opaque.add(name);
     }
-    super.visitVariableDeclaration(node);
   }
 }
 
@@ -807,8 +924,9 @@ final class _GatedVisitor extends RecursiveAstVisitor<void> {
   /// 리터럴 값 또는 바인딩된 상수 값이다.
   String? _literalValue(Expression expression) {
     if (expression is StringLiteral) return expression.stringValue;
-    if (expression is SimpleIdentifier) return bindings.values[expression.name];
-    return null;
+    return expression is SimpleIdentifier
+        ? bindings.resolve(expression)?.value
+        : null;
   }
 
   /// 요약한 인자 식 안의 모든 문자열 리터럴을 소비한다 — 원시 리터럴 패스가
@@ -829,10 +947,10 @@ final class _GatedVisitor extends RecursiveAstVisitor<void> {
       );
     }
     if (expression is SimpleIdentifier) {
-      final value = bindings.values[expression.name];
-      if (value != null) {
-        consumed.addAll(bindings.literals[expression.name] ?? const []);
-        return scanner.emitSql(value, expression);
+      final bound = bindings.resolve(expression);
+      if (bound != null) {
+        consumed.add(bound.literal);
+        return scanner.emitSql(bound.value, expression);
       }
     }
     scanner.emitDynamic(expression);
@@ -852,7 +970,8 @@ final class _GatedVisitor extends RecursiveAstVisitor<void> {
       return null;
     }
     if (expression is SimpleIdentifier) {
-      consumed.addAll(bindings.literals[expression.name] ?? const []);
+      final bound = bindings.resolve(expression);
+      if (bound != null) consumed.add(bound.literal);
     }
     final channel = escapeQualified(value);
     scanner.emit(channel, offset: expression.offset, node: expression);

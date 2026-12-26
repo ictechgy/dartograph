@@ -129,8 +129,8 @@ Future<void> run(Db db) async {
     expect(summarize(result), ['users@4']);
   });
 
-  test('상수 SQL은 호출 위치에서 한 번만 사실이 되고 재바인딩은 동적이다', () async {
-    await write('lib/repo.dart', r'''
+  test('상수 SQL은 호출 위치에서 한 번만 사실이 되고 다른 함수의 지역 상수와 섞이지 않는다', () async {
+    await write('lib/repo.dart', r"""
 import 'package:sqflite/sqflite.dart';
 
 const selectUsers = 'SELECT * FROM users';
@@ -149,20 +149,135 @@ void other() {
 void again(Database db) {
   db.query(table);
 }
-''');
+""");
 
     final result = await indexSchema(root.path);
 
+    // again의 table은 어휘 범위상 최상위 상수다 — other의 지역 상수는 보이지 않는다.
     expect(summarize(result), [
       'users@7',
       "~'DELETE FROM \$name WHERE id = 1'@8",
       '~name@9',
-      '~table@17',
+      'a@17',
     ]);
     expect(result.facts[1]['channelPrefix'], 'DELETE FROM ');
     expect(
       result.limitations,
-      contains(startsWith('dynamic-relation-names: 3 ')),
+      contains(startsWith('dynamic-relation-names: 2 ')),
+    );
+  });
+
+  test('테이블 이름은 사용 지점의 어휘 범위에서 가장 가까운 선언으로 푼다', () async {
+    await write('lib/shadow.dart', r"""
+import 'package:sqflite/sqflite.dart';
+
+const table = 'users';
+
+String get getter => 'orders';
+
+void otherFunction() {
+  const getter = 'users';
+  print(getter);
+}
+
+void viaGetter(Database db) {
+  db.query(getter);
+}
+
+void viaCatch(Database db) {
+  try {
+    throw 'orders';
+  } on String catch (table) {
+    db.query(table);
+  }
+}
+
+void viaParameter(Database db, String table) {
+  db.query(table);
+}
+
+void viaPattern(Database db, Object value) {
+  if (value case String table) {
+    db.query(table);
+  }
+  final (table, _) = ('orders', 1);
+  db.query(table);
+}
+
+void viaLoop(Database db) {
+  for (final table in ['orders', 'payments']) {
+    db.query(table);
+  }
+}
+
+void viaLocal(Database db) {
+  const table = 'sessions';
+  db.query(table);
+}
+
+void viaMutableLocal(Database db) {
+  var table = 'sessions';
+  table = 'orders';
+  db.query(table);
+}
+
+void viaTopLevel(Database db) {
+  db.query(table);
+}
+""");
+    await write('lib/classes.dart', r"""
+import 'package:sqflite/sqflite.dart';
+
+class A {
+  String get table => 'users';
+  Future<void> q(Database db) => db.query(table);
+}
+
+class B {
+  final table = 'orders';
+  Future<void> q(Database db) => db.query(table);
+}
+
+class C {
+  Future<void> q(Database db) => db.query(table);
+}
+
+enum Kind {
+  table;
+
+  Future<void> q(Database db) => db.query(table);
+}
+""");
+
+    final result = await indexSchema(root.path);
+    final byLine = {
+      for (final fact in result.facts)
+        '${(fact['location']! as Map)['path']}:'
+                '${(fact['location']! as Map)['line']}':
+            '${fact['dynamic'] == true ? '~' : ''}${fact['channel']}',
+    };
+
+    expect(byLine, {
+      // 다른 클래스의 필드·선언이 없는 이름은 끌어오지 않는다.
+      'lib/classes.dart:5': '~table',
+      'lib/classes.dart:10': 'orders',
+      'lib/classes.dart:14': '~table',
+      'lib/classes.dart:20': '~table',
+      // getter·catch 변수·매개변수·패턴 변수·루프 변수가 가리면 값을 모른다.
+      'lib/shadow.dart:13': '~getter',
+      'lib/shadow.dart:20': '~table',
+      'lib/shadow.dart:25': '~table',
+      'lib/shadow.dart:30': '~table',
+      'lib/shadow.dart:33': '~table',
+      'lib/shadow.dart:38': '~table',
+      // 지역 상수는 그 함수 안에서만, 최상위 상수는 가려지지 않은 곳에서 쓴다.
+      'lib/shadow.dart:44': 'sessions',
+      'lib/shadow.dart:50': '~table',
+      'lib/shadow.dart:54': 'users',
+    });
+    expect(
+      result.limitations,
+      contains(startsWith('dynamic-relation-names: 10 ')),
     );
   });
 

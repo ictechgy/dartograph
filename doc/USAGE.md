@@ -521,7 +521,11 @@ SQL 텍스트의 같은 문장 CTE 이름, `EXTRACT(YEAR FROM d)` 같은 함수 
 `IS [NOT] DISTINCT FROM`의 피연산자는 관계가 아니므로 사실로 내지 않는다(persistence
 생산자 공통 규칙 — [GRAPH-EXCHANGE.md](GRAPH-EXCHANGE.md#persistence-문서-schema)).
 수신자 타입은 해석하지 않는다(구문 스캔). import 게이트 안에서 sqflite와 같은 모양의
-다른 API 호출(예: `Map.update('users', fn)`)은 관계로 읽힐 수 있다. 비리터럴 SQL·테이블
+다른 API 호출(예: `Map.update('users', fn)`)은 관계로 읽힐 수 있다. 이름으로 넘긴 SQL·테이블
+인자는 사용 지점의 어휘 범위에서 가장 가까운 같은 파일 선언이 `const`·`final` 문자열
+리터럴 변수일 때만 그 값으로 읽는다 — 매개변수·catch 변수·패턴 변수·루프 변수·getter·
+메서드가 그 이름을 가리거나, 다른 클래스의 필드·다른 함수의 지역 상수뿐이면 동적이다.
+비리터럴 SQL·테이블
 인자·미해석 SQL 피연산자는 원문 요약을 channel로 한 `dynamic: true` 사실로 남기고
 `dynamic-relation-names`로 센다 — isthmus는 동적 사실을 직접 세어 "선언됐지만 안 쓰는
 관계" 판정을 `-unverified`로 낮춘다. Isar·Hive·ObjectBox·Realm·sembast·Firestore
