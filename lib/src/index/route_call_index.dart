@@ -148,6 +148,10 @@ final class _RouteScan {
   /// 누구의 것인지 모르는 dio 설정 쓰기가 있었다 — 모든 리터럴 base를 버린다.
   var dioGlobalUnknown = false;
 
+  /// 수신 객체를 해석하지 못한 대입(`dynamicValue.client = d`)이 쓴 속성 이름이다.
+  /// 같은 이름의 필드는 보지 못한 값을 담을 수 있다.
+  final dioUnseenWrites = <String>{};
+
   /// dio RequestOptions의 path·baseUrl·method를 바꾸는 위치 수다.
   final rewrites = <String, int>{};
 
@@ -184,7 +188,9 @@ final class _RouteScan {
     // 누구의 것인지 모른다 — 모든 리터럴 base를 버린다.
     if (dioConfigWritten.any(
       (variable) =>
-          dioShared.contains(variable) || !dioOwned.contains(variable),
+          dioShared.contains(variable) ||
+          !dioOwned.contains(variable) ||
+          dioUnseenWrites.contains(variable.name),
     )) {
       dioGlobalUnknown = true;
     }
@@ -455,9 +461,11 @@ final class _Prepass extends RecursiveAstVisitor<void> {
     };
     if (target != null && name != null) {
       _propertyWrite(node, target, name);
-    } else {
-      _variableWrite(node);
+      // 수신 객체를 해석하지 못하면 어느 필드에 무엇이 담기는지 모른다.
+      if (node.writeElement == null) scan.dioUnseenWrites.add(name);
     }
+    // `box.client = d`처럼 수신 객체가 명시된 필드 대입도 그 필드의 값을 바꾼다.
+    _variableWrite(node);
     super.visitAssignmentExpression(node);
   }
 
@@ -469,9 +477,9 @@ final class _Prepass extends RecursiveAstVisitor<void> {
       scan.rewrites.update(name, (n) => n + 1, ifAbsent: () => 1);
       return;
     }
-    // dynamic 수신 객체의 `baseUrl`·`method` 쓰기는 dio 설정일 수 있다 — 어느
-    // 객체인지 모른다.
-    if ((name == 'baseUrl' || name == 'method') &&
+    // dynamic 수신 객체의 `baseUrl`·`method` 쓰기와 `options` 교체는 dio 설정일
+    // 수 있다 — 어느 객체인지 모른다.
+    if ((name == 'baseUrl' || name == 'method' || name == 'options') &&
         target.staticType is DynamicType) {
       scan.dioGlobalUnknown = true;
       return;
@@ -508,13 +516,55 @@ final class _Prepass extends RecursiveAstVisitor<void> {
   }
 
   void _mark(AstNode node, Expression target) {
-    if (_insideFreshCascade(node)) return;
-    final variable = referencedVariable(target);
+    final cascade = node.parent;
+    if (cascade is CascadeExpression && identical(cascade.target, target)) {
+      _markCascadeTarget(target.unParenthesized);
+      return;
+    }
+    _markVariable(referencedVariable(target));
+  }
+
+  /// cascade 대상 [created]의 설정을 그 cascade의 절이 쓴다.
+  ///
+  /// `Dio()..options.baseUrl = …`와 `Dio(BaseOptions(…))..options.baseUrl = …`,
+  /// `BaseOptions()..baseUrl = …`는 방금 만든 객체의 초기 설정이다 — 다른 변수가
+  /// 그 객체를 볼 수 없다. `Dio(opts)..options.baseUrl = …`는 `opts`를 나눠 쓰는
+  /// 다른 dio도 바꾸므로 `opts`를 쓴 것으로 적는다. package:dio의 생성자가 아니면
+  /// (프로젝트 하위 타입·factory) 새 객체인지, 설정을 나눠 쓰는지 모른다.
+  void _markCascadeTarget(Expression created) {
+    if (created is! InstanceCreationExpression) {
+      _markVariable(referencedVariable(created));
+      return;
+    }
+    final type = created.constructorName.element?.enclosingElement;
+    if (type == null || !isFromPackage(type, 'dio')) {
+      scan.dioGlobalUnknown = true;
+      return;
+    }
+    if (type.name == 'BaseOptions') return;
+    final options = _positional(created.argumentList, 0)?.unParenthesized;
+    if (options == null) return;
+    if (options is InstanceCreationExpression) {
+      final optionsType = options.constructorName.element?.enclosingElement;
+      if (optionsType != null &&
+          isFromPackage(optionsType, 'dio') &&
+          optionsType.name == 'BaseOptions') {
+        return;
+      }
+    }
+    _markVariable(referencedVariable(options));
+  }
+
+  /// [variable]을 거친 설정 쓰기를 적는다.
+  void _markVariable(VariableElement? variable) {
     // Dio 하위 타입 안의 `options` 필드처럼 라이브러리 필드면 어느 인스턴스인지
     // 모른다. 매개변수로 받은 객체도 호출자가 넘긴 어느 인스턴스인지 모른다.
+    // 하위 타입이 getter로 재정의한 필드는 그 getter가 돌려주는 다른 객체를
+    // 가리킬 수 있다(`Dio get x => shared`).
     if (variable == null ||
         variable is FormalParameterElement ||
-        isFromPackage(variable, 'dio')) {
+        isFromPackage(variable, 'dio') ||
+        scan.declarations.isOverridden(variable)) {
       scan.dioGlobalUnknown = true;
     } else {
       scan.dioMutated.add(variable);
@@ -609,20 +659,17 @@ final class _Prepass extends RecursiveAstVisitor<void> {
     };
   }
 
-  /// `Dio()..options.baseUrl = …`처럼 새 객체의 초기 설정인지다.
-  bool _insideFreshCascade(AstNode node) {
-    final cascade = node.thisOrAncestorOfType<CascadeExpression>();
-    return cascade != null &&
-        cascade.target.unParenthesized is InstanceCreationExpression;
-  }
-
   void _variableWrite(AssignmentExpression node) {
     final written = node.writeElement?.baseElement;
     final variable = written is SetterElement ? written.variable : written;
-    if (variable is! VariableElement) return;
+    if (variable is! VariableElement || isFromPackage(variable, 'dio')) return;
     if (_isDioConfigType(variable.type)) {
       scan.dioMutated.add(variable);
-      _define(variable, node.rightHandSide);
+      // 복합 대입(`??=`)은 예전 값을 남길 수 있다 — 새 객체 하나로 증명되지 않는다.
+      _define(
+        variable,
+        node.operator.lexeme == '=' ? node.rightHandSide : null,
+      );
     }
   }
 

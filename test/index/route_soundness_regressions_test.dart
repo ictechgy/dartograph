@@ -528,6 +528,258 @@ Future<void> second() => untouched.get('/users');
       },
     );
 
+    test('a dynamic receiver replacing options drops the base', () async {
+      final result = await scan({
+        'lib/a.dart': '''
+import 'package:dio/dio.dart';
+
+Future<void> run() async {
+  final d = Dio(BaseOptions(baseUrl: 'https://old.example.test/v1'));
+  for (final dynamic e in <Object>[d]) {
+    e.options = BaseOptions(
+      baseUrl: 'https://new.example.test/v2',
+      method: 'POST',
+    );
+  }
+  await d.request('/orders');
+}
+''',
+      });
+      final fact = factIn(result, 'run');
+      expectUnknownBase(fact, '/orders');
+      expect(fact['method'], isNull);
+      expect(fact['methodDynamic'], isTrue);
+    });
+
+    test('a field assigned through its receiver is an alias', () async {
+      final result = await scan({
+        'lib/a.dart': '''
+import 'package:dio/dio.dart';
+
+class Box {
+  Dio client = Dio();
+}
+
+Future<void> run(Box box) async {
+  final d = Dio(BaseOptions(baseUrl: 'https://old.example.test/v1'));
+  box.client = d;
+  box.client.options.baseUrl = 'https://new.example.test/v2';
+  box.client.options.method = 'POST';
+  await d.request('/orders');
+}
+''',
+        'lib/cascade.dart': '''
+import 'package:dio/dio.dart';
+
+class Crate {
+  Dio client = Dio();
+}
+
+Future<void> byCascade(Crate crate) async {
+  final d = Dio(BaseOptions(baseUrl: 'https://old.example.test/v1'));
+  crate..client = d;
+  crate.client.options.baseUrl = 'https://new.example.test/v2';
+  await d.get('/orders');
+}
+''',
+        'lib/unseen.dart': '''
+import 'package:dio/dio.dart';
+
+class Shelf {
+  Dio holder = Dio();
+}
+
+Future<void> byDynamic(Shelf shelf, dynamic same) async {
+  final d = Dio(BaseOptions(baseUrl: 'https://old.example.test/v1'));
+  same.holder = d;
+  shelf.holder.options.baseUrl = 'https://new.example.test/v2';
+  await d.get('/orders');
+}
+''',
+      });
+      final fact = factIn(result, 'run');
+      expectUnknownBase(fact, '/orders');
+      expect(fact['method'], isNull);
+      expect(fact['methodDynamic'], isTrue);
+      expectUnknownBase(factIn(result, 'byCascade'), '/orders');
+      expectUnknownBase(factIn(result, 'byDynamic'), '/orders');
+    });
+
+    test(
+      'a write through a field that a subtype replaces reaches the other dio',
+      () async {
+        const shared = '''
+import 'package:dio/dio.dart';
+
+final d = Dio(BaseOptions(baseUrl: 'https://old.example.test/v1'));
+
+Future<void> run() => d.request('/orders');
+''';
+        final byClass = await scan({
+          'lib/a.dart':
+              '''
+$shared
+class A {
+  final Dio x = Dio();
+
+  void change() {
+    x.options.baseUrl = 'https://new.example.test/v2';
+    x.options.method = 'POST';
+  }
+}
+
+class B extends A {
+  @override
+  Dio get x => d;
+}
+''',
+        });
+        final byMixin = await scan({
+          'lib/a.dart':
+              '''
+$shared
+class A {
+  final Dio x = Dio();
+
+  void change() {
+    x.options.baseUrl = 'https://new.example.test/v2';
+    x.options.method = 'POST';
+  }
+}
+
+mixin Replacement {
+  Dio get x => d;
+}
+
+class B extends A with Replacement {}
+''',
+        });
+        for (final result in [byClass, byMixin]) {
+          final fact = factIn(result, 'run');
+          expectUnknownBase(fact, '/orders');
+          expect(fact['method'], isNull);
+          expect(fact['methodDynamic'], isTrue);
+        }
+        // 재정의하는 하위 타입이 없으면 그 필드의 dio만 바뀐다(대조군).
+        final plain = await scan({
+          'lib/a.dart':
+              '''
+$shared
+class A {
+  final Dio x = Dio();
+
+  void change() {
+    x.options.baseUrl = 'https://new.example.test/v2';
+  }
+}
+
+class B extends A {}
+''',
+        });
+        final kept = factIn(plain, 'run');
+        expect(kept['channel'], '/v1/orders');
+        expect(kept['authority'], 'old.example.test');
+        expect(kept['method'], 'GET');
+      },
+    );
+
+    test(
+      'a cascade on a second dio writes the options both dios share',
+      () async {
+        final result = await scan({
+          'lib/a.dart': '''
+import 'package:dio/dio.dart';
+
+Future<void> run() async {
+  final opts = BaseOptions(baseUrl: 'https://old.example.test/v1');
+  final d = Dio(opts);
+  Dio(opts)
+    ..options.baseUrl = 'https://new.example.test/v2'
+    ..options.method = 'POST';
+  await d.request('/orders');
+}
+''',
+          'lib/replace.dart': '''
+import 'package:dio/dio.dart';
+
+BaseOptions make() => BaseOptions();
+
+class AppDio extends DioForNative {
+  AppDio() : super(shared);
+}
+
+final shared = BaseOptions(baseUrl: 'https://old.example.test/v1');
+final viaShared = Dio(shared);
+
+void configure() {
+  AppDio()..options.baseUrl = 'https://new.example.test/v2';
+}
+
+Future<void> other() => viaShared.get('/orders');
+''',
+        });
+        final fact = factIn(result, 'run');
+        expectUnknownBase(fact, '/orders');
+        expect(fact['method'], isNull);
+        expect(fact['methodDynamic'], isTrue);
+        // 프로젝트 하위 타입의 생성자는 설정을 누구와 나눠 쓰는지 모른다.
+        expectUnknownBase(factIn(result, 'other'), '/orders');
+      },
+    );
+
+    test('a callback inside a cascade still counts as a write', () async {
+      final result = await scan({
+        'lib/a.dart': '''
+import 'package:dio/dio.dart';
+
+class Box {
+  void run(void Function() body) => body();
+}
+
+Future<void> run() async {
+  final d = Dio(BaseOptions(baseUrl: 'https://old.example.test/v1'));
+  Box()..run(() {
+    d.options.baseUrl = 'https://new.example.test/v2';
+    d.options.method = 'POST';
+  });
+  await d.request('/orders');
+}
+''',
+      });
+      final fact = factIn(result, 'run');
+      expectUnknownBase(fact, '/orders');
+      expect(fact['method'], isNull);
+      expect(fact['methodDynamic'], isTrue);
+    });
+
+    test('the first setup of a fresh dio is read from its cascade', () async {
+      // 인라인 BaseOptions로 방금 만든 dio의 cascade는 초기 설정이다(대조군).
+      final result = await scan({
+        'lib/a.dart': '''
+import 'package:dio/dio.dart';
+
+final plain = Dio()..options.baseUrl = 'https://a.example.test/v1';
+final inline = Dio(BaseOptions(method: 'POST'))
+  ..options.baseUrl = 'https://b.example.test/v2';
+final untouched = Dio(BaseOptions(baseUrl: 'https://c.example.test/v3'));
+
+Future<void> first() => plain.get('/users');
+Future<void> second() => inline.request('/users');
+Future<void> third() => untouched.get('/users');
+''',
+      });
+      final first = factIn(result, 'first');
+      expect(first['channel'], '/v1/users');
+      expect(first['authority'], 'a.example.test');
+      final second = factIn(result, 'second');
+      expect(second['channel'], '/v2/users');
+      expect(second['authority'], 'b.example.test');
+      expect(second['method'], 'POST');
+      final third = factIn(result, 'third');
+      expect(third['channel'], '/v3/users');
+      expect(third['authority'], 'c.example.test');
+    });
+
     test('a project BaseOptions or Options subclass is not read', () async {
       final result = await scan({
         'lib/a.dart': '''

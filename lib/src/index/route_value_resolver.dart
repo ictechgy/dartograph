@@ -58,6 +58,10 @@ final class ValueDeclarations {
   /// 증명된 초기식이다.
   Expression? initializerOf(Element element) =>
       _overridden.contains(element) ? null : _initializers[element];
+
+  /// 분석한 유닛 안의 하위 타입이 [element](인스턴스 필드)를 재정의하는지다.
+  /// 재정의된 필드를 읽는 식은 그 getter가 돌려주는 다른 객체를 가리킬 수 있다.
+  bool isOverridden(Element element) => _overridden.contains(element);
 }
 
 final class _DeclarationCollector extends RecursiveAstVisitor<void> {
