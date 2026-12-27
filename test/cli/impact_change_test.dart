@@ -221,6 +221,193 @@ void main() {
     );
   });
 
+  group('a path whose target changed between the snapshots', () {
+    // 두 대상이 모두 이미 비교되는 파일이라 어느 파일의 내용도 다르지 않다.
+    Future<Map<String, Object?>> compare(String old, String now) async {
+      final output = StringBuffer();
+      final error = StringBuffer();
+      final status = await runDartograph(
+        ['impact', '--before', old, '--format', 'json', now],
+        output: output,
+        error: error,
+      );
+      expect(status, 0, reason: error.toString());
+      return jsonDecode(output.toString()) as Map<String, Object?>;
+    }
+
+    void put(String name, String path, String content) =>
+        File(p.join(workspace.path, name, path))
+          ..createSync(recursive: true)
+          ..writeAsStringSync(content);
+
+    String contentHash(Map<String, Object?> result, String side) =>
+        (result[side] as Map)['analysis']['input']['contentHash'] as String;
+
+    void expectRetargeted(Map<String, Object?> result, String path) {
+      final changes = (result['changes'] as List).cast<Map<String, Object?>>();
+      expect(changes.map((change) => change['path']), [path]);
+      expect(changes.single['kind'], 'modified');
+      expect(changes.single['seedReason'], 'changed-link-target');
+      expect(
+        changes.single['beforeHash'],
+        isNot(changes.single['currentHash']),
+      );
+      expect(
+        contentHash(result, 'historical'),
+        isNot(contentHash(result, 'current')),
+      );
+    }
+
+    test('a package root link in package_config is listed', () async {
+      String side(String name, String target) {
+        put(
+          name,
+          'app/pubspec.yaml',
+          'name: app\nenvironment:\n  sdk: ^3.11.0\n',
+        );
+        put(name, 'app/.dart_tool/package_config.json', '''
+{"configVersion": 2, "packages": [
+  {"name": "app", "rootUri": "../", "packageUri": "lib/", "languageVersion": "3.11"},
+  {"name": "dep", "rootUri": "../.dep/", "packageUri": "lib/", "languageVersion": "3.11"}
+]}
+''');
+        put(name, 'app/a/pubspec.yaml', 'name: dep\n');
+        put(name, 'app/a/lib/base.dart', 'class Base {}\n');
+        put(name, 'app/b/pubspec.yaml', 'name: dep\n');
+        put(name, 'app/b/lib/base.dart', 'class Base {\n  void ping() {}\n}\n');
+        put(
+          name,
+          'app/lib/src/x.dart',
+          "import 'package:dep/base.dart';\n\n"
+              'class Local extends Base {\n  void ping() {}\n}\n',
+        );
+        Link(p.join(workspace.path, name, 'app/.dep')).createSync(target);
+        return p.join(workspace.path, name, 'app');
+      }
+
+      expectRetargeted(
+        await compare(side('old', 'a'), side('now', 'b')),
+        '.dep',
+      );
+    });
+
+    test('a duplicate directory link is listed', () async {
+      String side(String name, String target) {
+        put(
+          name,
+          'app/pubspec.yaml',
+          'name: app\nenvironment:\n  sdk: ^3.11.0\n',
+        );
+        put(name, 'app/lib/src/a/base.dart', 'class Base {}\n');
+        put(
+          name,
+          'app/lib/src/b/base.dart',
+          'class Base {\n  void ping() {}\n}\n',
+        );
+        put(
+          name,
+          'app/lib/src/x.dart',
+          "import 'zz/base.dart';\n\n"
+              'class Local extends Base {\n  void ping() {}\n}\n',
+        );
+        final source = p.join(workspace.path, name, 'app/lib/src');
+        Link(p.join(source, 'aa')).createSync('a');
+        Link(p.join(source, 'bb')).createSync('b');
+        Link(p.join(source, 'zz')).createSync(target);
+        return p.join(workspace.path, name, 'app');
+      }
+
+      expectRetargeted(
+        await compare(side('old', 'a'), side('now', 'b')),
+        'lib/src/zz',
+      );
+    });
+
+    test('the same links on both sides are not a change', () async {
+      String side(String name) {
+        put(
+          name,
+          'app/pubspec.yaml',
+          'name: app\nenvironment:\n  sdk: ^3.11.0\n',
+        );
+        put(name, 'app/lib/src/a/base.dart', 'class Base {}\n');
+        final source = p.join(workspace.path, name, 'app/lib/src');
+        Link(p.join(source, 'aa')).createSync('a');
+        Link(p.join(source, 'zz')).createSync('a');
+        return p.join(workspace.path, name, 'app');
+      }
+
+      final result = await compare(side('old'), side('now'));
+      expect(result['changes'], isEmpty);
+      expect(contentHash(result, 'historical'), contentHash(result, 'current'));
+    });
+  });
+
+  group('a local dependency outside the analysis root', () {
+    Future<Map<String, Object?>> compare(String oldBase, String newBase) async {
+      String side(String name, String base) {
+        void put(String path, String content) =>
+            File(p.join(workspace.path, name, path))
+              ..createSync(recursive: true)
+              ..writeAsStringSync(content);
+        put('app/pubspec.yaml', 'name: app\nenvironment:\n  sdk: ^3.11.0\n');
+        put('app/.dart_tool/package_config.json', '''
+{"configVersion": 2, "packages": [
+  {"name": "app", "rootUri": "../", "packageUri": "lib/", "languageVersion": "3.11"},
+  {"name": "dep", "rootUri": "../../dep/", "packageUri": "lib/", "languageVersion": "3.11"}
+]}
+''');
+        put('dep/pubspec.yaml', 'name: dep\n');
+        put('dep/lib/base.dart', base);
+        put(
+          'app/lib/src/x.dart',
+          "import 'package:dep/base.dart';\n\n"
+              'class Local extends Base {\n  void ping() {}\n}\n',
+        );
+        return p.join(workspace.path, name, 'app');
+      }
+
+      final output = StringBuffer();
+      final error = StringBuffer();
+      final status = await runDartograph(
+        [
+          'impact',
+          '--before',
+          side('old', oldBase),
+          '--format',
+          'json',
+          side('now', newBase),
+        ],
+        output: output,
+        error: error,
+      );
+      expect(status, 0, reason: error.toString());
+      return jsonDecode(output.toString()) as Map<String, Object?>;
+    }
+
+    Iterable<Object?> notCompared(Map<String, Object?> result) =>
+        (result['limitations'] as List).where(
+          (line) =>
+              (line as String).startsWith('external-inputs-not-compared:'),
+        );
+
+    test('that differs is reported as not compared', () async {
+      // 의존의 파일은 키와 지문에 들지만 변경 목록은 프로젝트 안 경로만 싣는다.
+      final result = await compare(
+        'class Base {}\n',
+        'class Base {\n  void ping() {}\n}\n',
+      );
+      expect(result['changes'], isEmpty);
+      expect(notCompared(result), hasLength(1));
+    });
+
+    test('that is the same on both sides adds no limitation', () async {
+      final result = await compare('class Base {}\n', 'class Base {}\n');
+      expect(result['changes'], isEmpty);
+      expect(notCompared(result), isEmpty);
+    });
+  });
+
   test('a snapshot reading a file outside the compared set says so', () async {
     write(current, 'lib/api.dart', 'int api() => 1;\n');
     File(

@@ -448,7 +448,10 @@ Limitations:
   `tool/lib/build/.generated/` are outside the key. The key is matched against
   the path that was read: a link in such a place is outside the key even when it
   points at an enumerated file, and so is a file of a local path dependency in a
-  directory the enumeration skips (`package:dep/.dart_tool/…`).
+  directory the enumeration skips (`package:dep/.dart_tool/…`). Where a path
+  leads is part of the key too: the links that were followed, duplicate links
+  that were skipped, and the directory a `package_config.json` package root
+  reaches through a link.
 - Symbolic links inside the project are followed like the analyzer does, but a
   directory reached through links is read only once. When several link paths
   resolve to the same directory, only the first in name order is analyzed; a

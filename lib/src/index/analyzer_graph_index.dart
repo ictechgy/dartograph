@@ -210,13 +210,27 @@ final class AnalysisInputCapture {
   const AnalysisInputCapture({
     required this.contentHash,
     required this.projectFiles,
+    this.projectLinks = const {},
+    this.externalHash = '',
   });
 
-  /// SDK·해석 입력 파일 경로/내용을 포함하는 지문이다(mtime 라벨이 아니다).
+  /// SDK·해석 입력 파일 경로/내용과, 열거가 따라간 경로 대응(심볼릭 링크와
+  /// package config의 패키지 루트가 실제로 가리키는 곳)을 포함하는 지문이다
+  /// (mtime 라벨이 아니다).
   final String contentHash;
 
   /// 프로젝트 안 Dart·설정 파일의 상대 경로와 내용 지문이다.
   final Map<String, String> projectFiles;
+
+  /// 프로젝트 안에서 다른 곳을 가리키는 경로(심볼릭 링크, package config가 패키지
+  /// 루트로 쓰는 링크 경로)의 상대 경로와 대상 지문이다. 대상만 바뀐 링크는 파일
+  /// 목록과 내용이 같아도 `package:`·상대 import가 묶이는 선언을 바꾼다.
+  final Map<String, String> projectLinks;
+
+  /// 프로젝트 밖 분석 입력(로컬 경로 의존의 파일, 프로젝트 밖 경로의 대응)의
+  /// 지문이다. 두 캡처에서 다르면 그 차이는 [projectFiles]·[projectLinks]에 없다.
+  /// 실행마다 바뀌는 package config(생성 시각)는 넣지 않는다.
+  final String externalHash;
 }
 
 /// 캐시와 같은 정규 파일·크기 경계를 적용하여 분석 입력 내용을 캡처한다.
@@ -225,8 +239,10 @@ final class AnalysisInputCapture {
 /// 색인보다 이 캡처를 먼저 한다).
 Future<AnalysisInputCapture> captureAnalysisInputs(String rootPath) async {
   final root = canonicalPackageRoot(rootPath);
-  final files = await _analysisInputFiles(root);
+  final mappings = <_PathMapping>[];
+  final files = await _analysisInputFiles(root, pathMappings: mappings);
   final values = <String>[];
+  final external = <String>[];
   final projectFiles = <String, String>{};
   for (final file in files) {
     final relative = p.posix.joinAll(
@@ -234,15 +250,38 @@ Future<AnalysisInputCapture> captureAnalysisInputs(String rootPath) async {
     );
     final hash = fileContentHash(file);
     values.add('$relative\u0000$hash');
-    if (isPathWithinRoot(file.path, root) &&
-        !relative.startsWith('.dart_tool/')) {
+    if (!isPathWithinRoot(file.path, root)) {
+      if (p.basename(file.path) != 'package_config.json') {
+        external.add('$relative\u0000$hash');
+      }
+    } else if (!relative.startsWith('.dart_tool/')) {
       projectFiles[relative] = hash;
     }
   }
+  // 경로 대응도 입력이다. 프로젝트 안 경로의 대응은 경로별로, 밖은 한 지문으로
+  // 남긴다.
+  final lines = _mappingLines(root, mappings);
+  values
+    ..add('\u0000path-mappings')
+    ..addAll(lines.map((line) => line.text));
+  final linkTargets = <String, List<String>>{};
+  for (final line in lines) {
+    if (line.inside && !line.path.startsWith('.dart_tool/')) {
+      (linkTargets[line.path] ??= []).add(line.text);
+    } else if (!line.inside) {
+      external.add(line.text);
+    }
+  }
+  String digest(Iterable<String> parts) =>
+      'sha256:${sha256.convert(utf8.encode(parts.join('\u0000')))}';
   return AnalysisInputCapture(
-    contentHash:
-        'sha256:${sha256.convert(utf8.encode('${Platform.version}\u0000${values.join('\u0000')}'))}',
+    contentHash: digest([Platform.version, ...values]),
     projectFiles: Map.unmodifiable(projectFiles),
+    projectLinks: Map.unmodifiable({
+      for (final MapEntry(:key, :value) in linkTargets.entries)
+        key: digest(value),
+    }),
+    externalHash: digest(external),
   );
 }
 
@@ -1315,8 +1354,9 @@ String _inputIdentity(String path) =>
 final class _KeyCoverage {
   /// [files]는 키가 열거한 파일이다. [anchors]는 실제 디렉터리와의 대응이 키에 든
   /// 디렉터리 경로다: 분석 루트, package config가 가리키는 의존 패키지의 라이브러리
-  /// 디렉터리(설정 바이트와 그 아래 파일의 실제 경로가 키에 든다), 같은 디렉터리를
-  /// 다시 가리켜 건너뛴 링크(경로와 대상이 키에 든다).
+  /// 디렉터리(설정에 적힌 경로가 실제 디렉터리와 다르면 그 대응이 키에 든다),
+  /// 같은 디렉터리를 다시 가리켜 건너뛴 링크(경로와 대상이 키에 든다). 대응은
+  /// [_PathMapping]으로 전체 키·증분 지문·입력 캡처에 똑같이 든다.
   _KeyCoverage(Iterable<File> files, {Iterable<String> anchors = const []})
     : _files = {for (final file in files) p.normalize(file.absolute.path)},
       _anchors = [
@@ -1401,20 +1441,21 @@ final class _KeyCoverage {
 /// 상한 초과([FormatException])는 다른 열거 경로와 같이 분석 실패로 전파한다.
 Future<_KeyCoverage> _keyCoverage(String root) async {
   // 키 계산과 같은 방식으로 순회한다 — 건너뛴 중복 링크도 같아야 한다.
-  final linkedDirectories = LinkedDirectoryVisits();
   final packageLibraries = <String>{};
+  final mappings = <_PathMapping>[];
   try {
     final files = await _analysisInputFiles(
       root,
-      linkedDirectories: linkedDirectories,
       packageLibraries: packageLibraries,
+      pathMappings: mappings,
     );
     return _KeyCoverage(
       files,
       anchors: [
         root,
         ...packageLibraries,
-        for (final skipped in linkedDirectories.skipped) skipped.path,
+        for (final mapping in mappings)
+          if (mapping.kind == _skippedLinkMapping) mapping.path,
       ],
     );
   } on FileSystemException {
@@ -3293,9 +3334,11 @@ _incrementalInputs(
 }) async {
   final unitHashes = <String, String>{};
   final inputs = <String>[];
+  final mappings = <_PathMapping>[];
   for (final file in await _analysisInputFiles(
     root,
     linkEscapes: linkEscapes,
+    pathMappings: mappings,
   )) {
     final relative = p.posix.joinAll(
       p.relative(file.path, from: root).split(p.separator),
@@ -3317,6 +3360,11 @@ _incrementalInputs(
     if (!regularFileExistsSync(file)) continue;
     unitHashes[source] = fileContentHash(file);
   }
+  // 경로 대응은 어느 유닛의 것인지 가리지 않고 설정 지문에 넣는다 — 대상만 바뀐
+  // 링크·패키지 루트는 파일 내용이 그대로여도 import가 묶이는 선언을 바꾼다.
+  inputs
+    ..add('\u0000path-mappings')
+    ..addAll(_mappingLines(root, mappings).map((line) => line.text));
   final fingerprint = sha256
       .convert(
         utf8.encode(
@@ -3576,8 +3624,12 @@ const _cacheSchemaVersion = 9;
 // 파일이 키에 들었는지만 보아, 키에 없는 링크의 대상을 키에 든 다른 파일로 바꾼
 // 뒤에도 낡은 결과를 재사용했다. 로컬 경로 의존의 `package:` 파일도 열거 결과와
 // 대조한다 — v45는 루트 밖 `package:` 파일을 모두 덮였다고 보았다.
+// 열거가 따라간 경로 대응을 전체 키·증분 지문·입력 캡처에 똑같이 넣는다(v47).
+// v46은 파일 목록과 내용, 그리고 전체 키에만 건너뛴 중복 링크를 넣어, package
+// config의 패키지 루트가 거치는 링크(`.dep -> a`)나 중복 링크(`zz -> a`)의 대상을
+// 이미 열거된 다른 디렉터리로 바꾼 뒤에도 낡은 결과를 재사용했다.
 const _cacheIdentity =
-    'dartograph-analysis-$toolVersion-cache-v46-read-path-key-coverage';
+    'dartograph-analysis-$toolVersion-cache-v47-path-mappings';
 
 /// 캐시 키를 계산하지 않는 경로에서 analyzer보다 먼저 분석 입력을 열거한다.
 ///
@@ -3631,11 +3683,11 @@ Future<String> _analysisCacheKey(
   Set<String>? linkEscapes,
   bool aggregateWorkspace = false,
 }) async {
-  final linkedDirectories = LinkedDirectoryVisits();
+  final mappings = <_PathMapping>[];
   final files = await _analysisInputFiles(
     root,
     linkEscapes: linkEscapes,
-    linkedDirectories: linkedDirectories,
+    pathMappings: mappings,
   );
   late Digest digest;
   final digestSink = ChunkedConversionSink<Digest>.withCallback(
@@ -3669,30 +3721,13 @@ Future<String> _analysisCacheKey(
     }
     bytes.add(const [0]);
   }
-  // 같은 디렉터리로 가는 링크 경로를 더하거나 지우면 파일 목록은 그대로인데 분석
-  // 단위의 경로와 symlink-duplicate-directories 수가 바뀐다. 건너뛴 경로와 그
-  // 정규 경로를 키에 넣어 낡은 결과를 재사용하지 않게 한다.
-  for (final skipped in linkedDirectories.skipped) {
+  // 파일 목록과 내용이 같아도 경로가 가리키는 곳이 다르면 다른 입력이다
+  // ([_PathMapping]).
+  for (final line in _mappingLines(root, mappings)) {
     bytes
-      ..add(utf8.encode('linked-directory-skipped'))
+      ..add(utf8.encode('path-mapping'))
       ..add(const [0])
-      ..add(utf8.encode(p.relative(skipped.path, from: root)))
-      ..add(const [0])
-      ..add(utf8.encode(skipped.canonical))
-      ..add(const [0]);
-  }
-  // 읽지 못해 건너뛴 디렉터리는 파일 목록에서 빠지기만 해서, 잠그거나 풀어도 키가
-  // 그대로일 수 있다. 그러면 unreadable-directories: 한계가 데워진 캐시에서 사라지거나
-  // 풀린 뒤에도 남는다(0.17.0은 키 계산이 실패해 캐시를 쓰지 않았다). 경로를 키에 넣는다.
-  final unreadable = [
-    for (final directory in linkedDirectories.unreadable)
-      p.posix.joinAll(p.relative(directory, from: root).split(p.separator)),
-  ]..sort();
-  for (final directory in unreadable) {
-    bytes
-      ..add(utf8.encode('directory-unreadable'))
-      ..add(const [0])
-      ..add(utf8.encode(directory))
+      ..add(utf8.encode(line.text))
       ..add(const [0]);
   }
   bytes.close();
@@ -3701,19 +3736,22 @@ Future<String> _analysisCacheKey(
 
 /// [root]의 캐시 키·증분 해시가 읽는 분석 입력 파일이다(경로순).
 ///
-/// [linkedDirectories]를 주면 루트 순회가 그 기록을 쓴다. 의존 패키지의 `lib/`
-/// 순회는 분석 단위가 아니어서 따로 기록한다.
-///
 /// [packageLibraries]를 주면 package config가 가리키는 패키지의 라이브러리 디렉터리를
 /// 설정에 적힌 경로 그대로(링크를 풀지 않고) 담는다 — analyzer가 `package:` 파일을
 /// 읽는 경로다.
+///
+/// [pathMappings]를 주면 열거가 따라간 경로 대응을 담는다([_PathMapping]).
 Future<List<File>> _analysisInputFiles(
   String root, {
   Set<String>? linkEscapes,
-  LinkedDirectoryVisits? linkedDirectories,
   Set<String>? packageLibraries,
+  List<_PathMapping>? pathMappings,
 }) async {
   final files = <String, File>{};
+  final rootVisits = LinkedDirectoryVisits();
+  // 의존 패키지의 라이브러리 디렉터리는 하나씩 따로 순회한다(중복 판정을 서로
+  // 나누지 않는다).
+  final dependencyVisits = <LinkedDirectoryVisits>[];
 
   void addFile(File file) {
     // 존재하는 장치·FIFO·소켓은 FormatException이다 — 키 해시가 장치를 끝없이
@@ -3725,11 +3763,14 @@ Future<List<File>> _analysisInputFiles(
 
   void addDirectory(Directory directory, String boundary, String displayBase) {
     if (!directory.existsSync()) return;
+    final visits = LinkedDirectoryVisits();
+    dependencyVisits.add(visits);
     for (final file in _projectFiles(
       directory,
       boundary: boundary,
       displayBase: displayBase,
       linkEscapes: linkEscapes,
+      linkedDirectories: visits,
       // 의존 패키지의 라이브러리 디렉터리는 소스다 — 그 안의 `build`도 읽는다.
       insideSourceDirectory: true,
     )) {
@@ -3781,6 +3822,18 @@ Future<List<File>> _analysisInputFiles(
         continue;
       }
       packageLibraries?.add(package.library);
+      // 설정에 적힌 루트가 링크를 거치면(`rootUri: ../.dep`, `.dep -> a`) 그
+      // 링크의 대상이 `package:` URI가 묶이는 파일을 정한다. 설정 바이트는 대상이
+      // 바뀌어도 그대로다. 내용 고정 의존도 같다 — 링크가 다른 버전을 가리킬 수
+      // 있다.
+      final writtenRoot = p.normalize(package.root);
+      if (!p.equals(writtenRoot, dependencyRoot.path)) {
+        pathMappings?.add((
+          kind: _packageRootMapping,
+          path: writtenRoot,
+          target: dependencyRoot.path,
+        ));
+      }
       if (p.equals(dependencyRoot.path, packageRoot.path)) continue;
       addFile(File(p.join(dependencyRoot.path, 'pubspec.yaml')));
       addFile(File(p.join(dependencyRoot.path, 'analysis_options.yaml')));
@@ -3799,8 +3852,19 @@ Future<List<File>> _analysisInputFiles(
       // 프로젝트 안 의존(중첩 패키지·path dep)은 프로젝트 루트가 경계다.
       // 바깥 의존(pub-cache 등)의 링크는 그 패키지 루트를 경계로 본다.
       final inside = isPathWithinRoot(dependencyRoot.path, root);
+      final resolvedLibrary = library.existsSync()
+          ? await _resolved(library)
+          : library;
+      // 패키지 루트 아래의 라이브러리 디렉터리가 또 링크일 수 있다(`lib -> src`).
+      if (!p.equals(resolvedLibrary.path, library.path)) {
+        pathMappings?.add((
+          kind: _packageLibraryMapping,
+          path: p.normalize(package.library),
+          target: resolvedLibrary.path,
+        ));
+      }
       addDirectory(
-        library.existsSync() ? await _resolved(library) : library,
+        resolvedLibrary,
         inside ? root : dependencyRoot.path,
         inside ? '' : '${p.basename(dependencyRoot.path)}/',
       );
@@ -3825,7 +3889,7 @@ Future<List<File>> _analysisInputFiles(
     skipHiddenDirectories: true,
     boundary: root,
     linkEscapes: linkEscapes,
-    linkedDirectories: linkedDirectories,
+    linkedDirectories: rootVisits,
   )) {
     final base = p.basename(file.path);
     if (file.path.endsWith('.dart') || base == 'analysis_options.yaml') {
@@ -3837,7 +3901,7 @@ Future<List<File>> _analysisInputFiles(
       }
     }
   }
-  _addHiddenSourceFiles(root, linkedDirectories, addFile);
+  _addHiddenSourceFiles(root, rootVisits, addFile);
   await addPackage(Directory(root));
   final nestedPaths = nestedPackages.keys.toList()..sort();
   for (final path in nestedPaths) {
@@ -3845,9 +3909,83 @@ Future<List<File>> _analysisInputFiles(
   }
   _addIncludedOptionsFiles(root, files.values.toList(), addFile);
   _addInheritedOptionsFiles(root, [root, ...nestedPaths], addFile);
+  if (pathMappings != null) {
+    for (final visits in [rootVisits, ...dependencyVisits]) {
+      for (final link in visits.followed) {
+        pathMappings.add((
+          kind: _followedLinkMapping,
+          path: link.path,
+          target: link.canonical,
+        ));
+      }
+      for (final link in visits.skipped) {
+        pathMappings.add((
+          kind: _skippedLinkMapping,
+          path: link.path,
+          target: link.canonical,
+        ));
+      }
+      for (final directory in visits.unreadable) {
+        pathMappings.add((
+          kind: _unreadableDirectoryMapping,
+          path: directory,
+          target: '',
+        ));
+      }
+    }
+  }
   final result = files.values.toList()
     ..sort((a, b) => a.path.compareTo(b.path));
   return result;
+}
+
+/// 분석 입력 열거가 따라간 경로 대응 하나다 — [path]로 읽으면 [target]이 나온다.
+///
+/// 파일 목록과 내용만으로는 입력이 정해지지 않는다. 대상만 바꾼 링크가 가리키는
+/// 파일이 이미 다른 경로로 열거돼 있으면 목록과 내용은 그대로인데, 그 경로의
+/// import가 묶이는 선언은 달라진다. 전체 결과 캐시의 키, 증분 설정 지문, 입력
+/// 캡처([captureAnalysisInputs])가 같은 대응을 넣는다([_mappingLines]).
+///
+/// - [_followedLinkMapping]: 순회가 따라간 심볼릭 링크다(연 디렉터리 링크와 파일
+///   링크). 그 아래 파일은 링크 경로로 열거된다.
+/// - [_skippedLinkMapping]: 같은 디렉터리를 이미 다른 링크로 열어 건너뛴 링크다.
+///   파일 목록에는 흔적이 없지만 분석 단위의 경로와
+///   symlink-duplicate-directories 수를 바꾸고, 그 경로의 import를 정한다.
+/// - [_unreadableDirectoryMapping]: 목록을 읽지 못해 건너뛴 디렉터리다([target]은
+///   빈 문자열). 잠그거나 풀어도 파일 목록이 그대로일 수 있다.
+/// - [_packageRootMapping]·[_packageLibraryMapping]: package config에 적힌 패키지
+///   루트와 라이브러리 디렉터리가 링크를 거쳐 닿는 실제 디렉터리다. 설정 바이트는
+///   링크의 대상이 바뀌어도 그대로다.
+typedef _PathMapping = ({String kind, String path, String target});
+
+const _followedLinkMapping = 'link';
+const _skippedLinkMapping = 'linked-directory-skipped';
+const _unreadableDirectoryMapping = 'directory-unreadable';
+const _packageRootMapping = 'package-root';
+const _packageLibraryMapping = 'package-library';
+
+/// [mappings]를 지문에 넣을 줄로 바꾼다. 중복을 없애고 정렬한다.
+///
+/// 경로는 [root] 기준 posix 상대 경로로 적는다 — 내용이 같은 두 checkout의 지문이
+/// 놓인 자리 때문에 달라지지 않는다. [inside]는 [path]가 [root] 안인지다.
+List<({String path, bool inside, String text})> _mappingLines(
+  String root,
+  List<_PathMapping> mappings,
+) {
+  String relative(String path) => path.isEmpty
+      ? ''
+      : p.posix.joinAll(p.relative(path, from: root).split(p.separator));
+  final lines = <String, ({String path, bool inside, String text})>{};
+  for (final mapping in mappings) {
+    final path = relative(mapping.path);
+    final text = '${mapping.kind}\u0000$path\u0000${relative(mapping.target)}';
+    lines[text] = (
+      path: path,
+      inside: isPathWithinRoot(mapping.path, root),
+      text: text,
+    );
+  }
+  return [for (final text in lines.keys.toList()..sort()) lines[text]!];
 }
 
 /// 루트 안 `analysis_options.yaml`이 `include:`로 닿는 옵션 파일을 [addFile]에 더한다.

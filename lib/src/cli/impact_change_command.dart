@@ -30,19 +30,39 @@ Future<int> _runImpactChange(
   final afterInput = await captureAnalysisInputs(afterRoot);
   final after = await indexPackage(afterRoot);
   final afterCheck = await captureAnalysisInputs(afterRoot);
+  // 내용이 바뀐 파일과, 가리키는 곳이 바뀐 경로(심볼릭 링크, package config가
+  // 패키지 루트로 쓰는 링크)다. 링크의 대상만 바뀌면 어느 파일의 내용도 그대로다.
   final changed =
-      {...beforeInput.projectFiles.keys, ...afterInput.projectFiles.keys}
+      {
+            ...beforeInput.projectFiles.keys,
+            ...afterInput.projectFiles.keys,
+            ...beforeInput.projectLinks.keys,
+            ...afterInput.projectLinks.keys,
+          }
           .where(
             (path) =>
-                beforeInput.projectFiles[path] != afterInput.projectFiles[path],
+                beforeInput.projectFiles[path] !=
+                    afterInput.projectFiles[path] ||
+                beforeInput.projectLinks[path] != afterInput.projectLinks[path],
           )
           .toList()
         ..sort();
+  bool present(AnalysisInputCapture capture, String path) =>
+      capture.projectFiles.containsKey(path) ||
+      capture.projectLinks.containsKey(path);
+  // 내용은 그대로고 가리키는 곳만 바뀐 경로다(디렉터리 링크는 내용 지문이 없다).
+  bool retargeted(String path) =>
+      beforeInput.projectFiles[path] == afterInput.projectFiles[path];
+  // 내용이 바뀌었으면 내용 지문, 대상만 바뀌었으면 대상 지문이다.
+  String? fingerprint(AnalysisInputCapture capture, String path) =>
+      retargeted(path)
+      ? capture.projectLinks[path]
+      : capture.projectFiles[path];
   final historical = ImpactAnalysis.analyze(
     before.graph.snapshot(),
     changedSources: {
       for (final path in changed)
-        if (beforeInput.projectFiles.containsKey(path)) 'project:$path',
+        if (present(beforeInput, path)) 'project:$path',
     },
     maxDepth: depth,
     limit: limit,
@@ -54,7 +74,7 @@ Future<int> _runImpactChange(
     after.graph.snapshot(),
     changedSources: {
       for (final path in changed)
-        if (afterInput.projectFiles.containsKey(path)) 'project:$path',
+        if (present(afterInput, path)) 'project:$path',
     },
     maxDepth: depth,
     limit: limit,
@@ -88,7 +108,11 @@ Future<int> _runImpactChange(
         (detail) => detail.startsWith(uncachedInputsLimitationPrefix),
       ),
     ))
-      'external-inputs-not-compared: a snapshot reads files outside the compared file set (see cache-external-imports); changes to those files are not in the change list',
+      'external-inputs-not-compared: a snapshot reads files outside the compared file set (see cache-external-imports); changes to those files are not in the change list'
+    // 프로젝트 밖 로컬 의존의 파일과 프로젝트 밖 경로의 대응은 지문으로만
+    // 비교한다 — 다르다는 것은 알지만 변경 목록에 실을 경로가 없다.
+    else if (beforeInput.externalHash != afterInput.externalHash)
+      'external-inputs-not-compared: local dependency files or link targets outside the analysis root differ between the snapshots; those changes are not in the change list',
     if (changed.any((path) => !path.endsWith('.dart')))
       'configuration-change: changed non-Dart inputs are listed but their runtime propagation is not inferred',
     if (stale)
@@ -123,14 +147,16 @@ Future<int> _runImpactChange(
           for (final path in changed)
             {
               'path': path,
-              'kind': !beforeInput.projectFiles.containsKey(path)
+              'kind': !present(beforeInput, path)
                   ? 'added'
-                  : !afterInput.projectFiles.containsKey(path)
+                  : !present(afterInput, path)
                   ? 'deleted'
                   : 'modified',
-              'beforeHash': beforeInput.projectFiles[path],
-              'currentHash': afterInput.projectFiles[path],
-              'seedReason': path.endsWith('.dart')
+              'beforeHash': fingerprint(beforeInput, path),
+              'currentHash': fingerprint(afterInput, path),
+              'seedReason': retargeted(path)
+                  ? 'changed-link-target'
+                  : path.endsWith('.dart')
                   ? 'changed-file-content'
                   : 'changed-configuration',
             },

@@ -167,6 +167,22 @@ final class LinkedDirectoryVisits {
   List<({String path, String canonical})> get skipped =>
       List.unmodifiable(_skipped);
 
+  final _followed = <({String path, String canonical})>[];
+
+  /// 순회가 따라간 심볼릭 링크의 경로와 그 정규 경로다(만난 순서). 연 디렉터리
+  /// 링크와 돌려준 파일 링크다.
+  ///
+  /// 링크 아래에서 돌려준 파일은 링크 경로로 읽히므로, 그 경로가 어느 실제
+  /// 파일인지는 이 대응이 정한다. 캐시 키와 입력 지문은 이 대응도 넣는다 — 대상만
+  /// 바꾼 링크가 가리키는 파일이 이미 다른 경로로 열거돼 있으면 파일 목록과 내용은
+  /// 그대로다.
+  List<({String path, String canonical})> get followed =>
+      List.unmodifiable(_followed);
+
+  /// 링크 [path]를 따라가 [canonical]을 읽었다고 남긴다.
+  void recordFollowed(String path, String canonical) =>
+      _followed.add((path: path, canonical: canonical));
+
   final _unreadable = <String>{};
 
   /// 분석 범위 안에서 목록을 읽지 못해 건너뛴 디렉터리 경로다(권한 거부 등).
@@ -364,7 +380,11 @@ final class _ProjectFileWalk {
     // typeSync는 링크를 따라가므로 끊어진 링크는 notFound가 되어 제외된다.
     final type = FileSystemEntity.typeSync(link.path);
     if (type == FileSystemEntityType.file) {
-      _recordLinkEscape(link, boundary, displayBase, linkEscapes);
+      final target = _resolvedLinkTarget(link);
+      if (target != null) {
+        _visits.recordFollowed(link.path, target);
+        _recordLinkEscape(link, target, boundary, displayBase, linkEscapes);
+      }
       yield File(link.path);
     } else if (type == FileSystemEntityType.directory) {
       if (_skips(link.path)) return;
@@ -374,17 +394,20 @@ final class _ProjectFileWalk {
       if (boundary != null && !isPathWithinRoot(target, boundary)) {
         linkEscapes?.add(_displayPath(link.path, boundary, displayBase));
       }
-      yield* _open(link.path, target, throughLink: true);
+      yield* _open(link.path, target, throughLink: true, link: true);
     } else if (File(link.path).existsSync()) {
       // 장치는 notFound 종류로 보고되지만 존재한다. FIFO·소켓도 여기다.
       throw const NonRegularFileException();
     }
   }
 
+  /// [link]는 [path] 자체가 심볼릭 링크인지다(링크 아래의 실제 하위 디렉터리는
+  /// [throughLink]만 참이다).
   Iterable<File> _open(
     String path,
     String canonical, {
     required bool throughLink,
+    bool link = false,
   }) sync* {
     if (!_visits.admits(
       path,
@@ -394,6 +417,7 @@ final class _ProjectFileWalk {
     )) {
       return;
     }
+    if (link) _visits.recordFollowed(path, canonical);
     final source = standardSourceDirectories.contains(p.basename(path));
     _ancestors.add(canonical);
     if (source) _sourceDepth++;
@@ -411,16 +435,17 @@ final class _ProjectFileWalk {
   }
 }
 
-/// 파일 링크의 실제 대상이 [boundary]를 벗어나면 [sink]에 표시 경로를 남긴다.
+/// 파일 링크의 실제 대상 [target]이 [boundary]를 벗어나면 [sink]에 표시 경로를
+/// 남긴다.
 void _recordLinkEscape(
   Link link,
+  String target,
   String? boundary,
   String displayBase,
   Set<String>? sink,
 ) {
   if (boundary == null || sink == null) return;
-  final target = _resolvedLinkTarget(link);
-  if (target != null && !isPathWithinRoot(target, boundary)) {
+  if (!isPathWithinRoot(target, boundary)) {
     sink.add(_displayPath(link.path, boundary, displayBase));
   }
 }
