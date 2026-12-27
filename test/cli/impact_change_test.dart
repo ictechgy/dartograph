@@ -323,6 +323,114 @@ void main() {
       );
     });
 
+    test('a package root link inside .dart_tool is listed', () async {
+      // `dep: {path: .dart_tool/dep}`다. 생성된 설정 파일의 바이트는 비교하지
+      // 않지만 그 옆 링크의 대상은 비교한다.
+      String side(String name, String target) {
+        put(
+          name,
+          'app/pubspec.yaml',
+          'name: app\nenvironment:\n  sdk: ^3.11.0\n',
+        );
+        put(name, 'app/.dart_tool/package_config.json', '''
+{"configVersion": 2, "packages": [
+  {"name": "app", "rootUri": "../", "packageUri": "lib/", "languageVersion": "3.11"},
+  {"name": "dep", "rootUri": "dep/", "packageUri": "lib/", "languageVersion": "3.11"}
+]}
+''');
+        put(name, 'app/a/pubspec.yaml', 'name: dep\n');
+        put(name, 'app/a/lib/base.dart', 'class Base {}\n');
+        put(name, 'app/b/pubspec.yaml', 'name: dep\n');
+        put(name, 'app/b/lib/base.dart', 'class Base {\n  void ping() {}\n}\n');
+        put(
+          name,
+          'app/lib/src/x.dart',
+          "import 'package:dep/base.dart';\n\n"
+              'class Local extends Base {\n  void ping() {}\n}\n',
+        );
+        Link(
+          p.join(workspace.path, name, 'app/.dart_tool/dep'),
+        ).createSync(target);
+        return p.join(workspace.path, name, 'app');
+      }
+
+      expectRetargeted(
+        await compare(side('old', '../a'), side('now', '../b')),
+        '.dart_tool/dep',
+      );
+    });
+
+    test('the library directory link of the analyzed package is '
+        'listed', () async {
+      String side(String name, String target) {
+        put(
+          name,
+          'app/pubspec.yaml',
+          'name: app\nenvironment:\n  sdk: ^3.11.0\n',
+        );
+        put(name, 'app/.dart_tool/package_config.json', '''
+{"configVersion": 2, "packages": [
+  {"name": "app", "rootUri": "../", "packageUri": "lib/src/.generated/", "languageVersion": "3.11"}
+]}
+''');
+        put(name, 'app/lib/src/a/base.dart', 'class Base {}\n');
+        put(
+          name,
+          'app/lib/src/b/base.dart',
+          'class Base {\n  void ping() {}\n}\n',
+        );
+        put(
+          name,
+          'app/lib/src/x.dart',
+          "import 'package:app/base.dart';\n\n"
+              'class Local extends Base {\n  void ping() {}\n}\n',
+        );
+        Link(
+          p.join(workspace.path, name, 'app/lib/src/.generated'),
+        ).createSync(target);
+        return p.join(workspace.path, name, 'app');
+      }
+
+      expectRetargeted(
+        await compare(side('old', 'a'), side('now', 'b')),
+        'lib/src/.generated',
+      );
+    });
+
+    test('a generated configuration that differs only in bytes is not a '
+        'change', () async {
+      String side(String name, String generated) {
+        put(
+          name,
+          'app/pubspec.yaml',
+          'name: app\nenvironment:\n  sdk: ^3.11.0\n',
+        );
+        put(name, 'app/.dart_tool/package_config.json', '''
+{"configVersion": 2, "generated": "$generated", "packages": [
+  {"name": "app", "rootUri": "../", "packageUri": "lib/", "languageVersion": "3.11"},
+  {"name": "dep", "rootUri": "dep/", "packageUri": "lib/", "languageVersion": "3.11"}
+]}
+''');
+        put(name, 'app/a/pubspec.yaml', 'name: dep\n');
+        put(name, 'app/a/lib/base.dart', 'class Base {}\n');
+        put(
+          name,
+          'app/lib/src/x.dart',
+          "import 'package:dep/base.dart';\n\nclass Local extends Base {}\n",
+        );
+        Link(
+          p.join(workspace.path, name, 'app/.dart_tool/dep'),
+        ).createSync('../a');
+        return p.join(workspace.path, name, 'app');
+      }
+
+      final result = await compare(
+        side('old', '2026-12-26T00:00:00.000Z'),
+        side('now', '2026-12-27T00:00:00.000Z'),
+      );
+      expect(result['changes'], isEmpty);
+    });
+
     test('the same links on both sides are not a change', () async {
       String side(String name) {
         put(

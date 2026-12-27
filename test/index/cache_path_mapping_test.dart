@@ -174,6 +174,74 @@ class Local extends Base {
     );
   });
 
+  group('the library directory of the analyzed package that is a link', () {
+    // 자기 패키지의 `packageUri`가 숨김 링크를 거친다. `a`와 `b`는 둘 다 이미
+    // 열거되므로 `.generated`가 어느 쪽인지는 설정 바이트에도 파일 목록에도 없다.
+    setUp(() async {
+      await write('app/pubspec.yaml', 'name: app\n');
+      await write('app/.dart_tool/package_config.json', '''
+{"configVersion": 2, "packages": [
+  {"name": "app", "rootUri": "../", "packageUri": "lib/src/.generated/", "languageVersion": "3.11"}
+]}
+''');
+      await write('app/lib/src/a/base.dart', plain);
+      await write('app/lib/src/b/base.dart', withPing);
+      await point('app/lib/src/.generated', 'a');
+      await write(
+        'app/lib/src/x.dart',
+        "import 'package:app/base.dart';\n$local",
+      );
+    });
+
+    everyFingerprint(
+      ping: 'project:lib/src/x.dart::Local.ping',
+      linkPath: 'lib/src/.generated',
+      retarget: () => point('app/lib/src/.generated', 'b'),
+    );
+  });
+
+  group('a package root that is a link inside .dart_tool', () {
+    // `dep: {path: .dart_tool/dep}`다. 생성된 설정 파일의 바이트는 비교에서 빼지만
+    // 그 옆 링크가 가리키는 곳은 `package:dep/…`가 묶이는 파일을 정한다.
+    setUp(() async {
+      await write('app/pubspec.yaml', 'name: app\n');
+      await write('app/.dart_tool/package_config.json', '''
+{"configVersion": 2, "packages": [
+  {"name": "app", "rootUri": "../", "packageUri": "lib/", "languageVersion": "3.11"},
+  {"name": "dep", "rootUri": "dep/", "packageUri": "lib/", "languageVersion": "3.11"}
+]}
+''');
+      await write('app/a/pubspec.yaml', 'name: dep\n');
+      await write('app/a/lib/base.dart', plain);
+      await write('app/b/pubspec.yaml', 'name: dep\n');
+      await write('app/b/lib/base.dart', withPing);
+      await point('app/.dart_tool/dep', '../a');
+      await write(
+        'app/lib/src/x.dart',
+        "import 'package:dep/base.dart';\n$local",
+      );
+    });
+
+    everyFingerprint(
+      ping: 'package:app/src/x.dart::Local.ping',
+      linkPath: '.dart_tool/dep',
+      retarget: () => point('app/.dart_tool/dep', '../b'),
+    );
+
+    test('the generated configuration file itself is still not '
+        'compared', () async {
+      final root = '${sandbox.path}/app';
+      final capture = await captureAnalysisInputs(root);
+
+      expect(
+        capture.projectFiles.keys.where(
+          (path) => path.startsWith('.dart_tool/'),
+        ),
+        isEmpty,
+      );
+    });
+  });
+
   group('a duplicate directory link the enumeration skips', () {
     // `aa -> a`와 `bb -> b`를 먼저 열었으므로 `zz`는 어느 쪽을 가리켜도 중복이라
     // 건너뛴다. 파일 목록은 `zz`의 대상과 무관하다.

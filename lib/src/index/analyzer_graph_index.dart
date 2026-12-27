@@ -259,16 +259,18 @@ Future<AnalysisInputCapture> captureAnalysisInputs(String rootPath) async {
     }
   }
   // 경로 대응도 입력이다. 프로젝트 안 경로의 대응은 경로별로, 밖은 한 지문으로
-  // 남긴다.
+  // 남긴다. `.dart_tool/` 아래 경로의 대응도 경로별로 남긴다 — 위에서 뺀 것은
+  // 실행마다 바뀌는 생성 파일의 **바이트**고, `dep: {path: .dart_tool/dep}`의
+  // 링크가 어디를 가리키는지는 `package:dep/…`가 묶이는 파일을 정하는 입력이다.
   final lines = _mappingLines(root, mappings);
   values
     ..add('\u0000path-mappings')
     ..addAll(lines.map((line) => line.text));
   final linkTargets = <String, List<String>>{};
   for (final line in lines) {
-    if (line.inside && !line.path.startsWith('.dart_tool/')) {
+    if (line.inside) {
       (linkTargets[line.path] ??= []).add(line.text);
-    } else if (!line.inside) {
+    } else {
       external.add(line.text);
     }
   }
@@ -645,16 +647,31 @@ final class AnalyzerGraphIndex {
     // 다시 해석될 파일의 사실을 미리 파싱하던 낭비를 없앤다.
     final reverseImports = <String, Set<String>>{};
     final cachedLibraries = <String, String>{};
+    // 링크 별칭으로 읽힌 라이브러리의 실제 경로다(논리 경로 → 실제 경로).
+    final realLibraries = <String, String>{};
     for (final entry in cached.entries) {
       final library = entry.value.facts['librarySource'];
       if (library is! String) continue;
       cachedLibraries[entry.key] = library;
+      final real = entry.value.facts['libraryRealSource'];
+      if (real is String) realLibraries[library] = real;
       final dependencies = entry.value.facts['dependencies'];
       if (dependencies is! List) continue;
       for (final dependency in dependencies) {
         if (dependency is String) {
           reverseImports.putIfAbsent(dependency, () => <String>{}).add(library);
         }
+      }
+    }
+    // 같은 파일을 다른 링크 별칭으로 import한 쪽은 그 파일의 실제 경로로 의존을
+    // 적는다([_libraryDependencies]). 별칭 경로로 열거된 라이브러리가 낡으면 실제
+    // 경로로 의존한 쪽도 낡는다.
+    for (final MapEntry(key: library, value: real) in realLibraries.entries) {
+      final dependents = reverseImports[real];
+      if (dependents != null) {
+        reverseImports
+            .putIfAbsent(library, () => <String>{})
+            .addAll(dependents);
       }
     }
     // 1단계 — 캐시 키가 어긋난 파일(변경·신규)을 고른다. 재사용 후보의 사실
@@ -694,12 +711,20 @@ final class AnalyzerGraphIndex {
       if (extracted != null) facts[extracted.source] = extracted;
     }
     final currentSources = sourcesOf.values.toSet();
+    // 바뀐 라이브러리는 논리 경로와 실제 경로 둘 다로 찾는다 — `zz/base.dart`로
+    // import한 쪽은 `a/base.dart`가 바뀐 것을 실제 경로로만 알아본다.
     final seeds = <String>{
-      for (final source in resolved) ?facts[source]?.librarySource,
+      for (final source in resolved) ...[
+        ?facts[source]?.librarySource,
+        ?facts[source]?.libraryRealSource,
+      ],
     };
     final removed = <String>[
       for (final entry in cachedLibraries.entries)
-        if (!currentSources.contains(entry.key)) entry.value,
+        if (!currentSources.contains(entry.key)) ...[
+          entry.value,
+          ?realLibraries[entry.value],
+        ],
     ];
     final staleLibraries = IncrementalCache.reverseClosure([
       ...seeds,
@@ -1129,7 +1154,37 @@ Future<_UnitFacts?> _resolveUnitFacts({
       library.firstFragment.source.fullName,
       root,
     ),
+    libraryRealSource: _realSourcePath(
+      library.firstFragment.source.fullName,
+      root,
+      keyCoverage,
+    ),
   );
+}
+
+/// [fullName]의 디렉터리 링크를 모두 푼 실제 자리의 루트 기준 상대 경로다.
+///
+/// 같은 디렉터리를 가리키는 링크가 둘이면(`lib/src/aa -> a`, `lib/src/zz -> a`)
+/// 같은 파일이 여러 논리 경로로 읽힌다. 증분 무효화는 바뀐 파일과 그 파일을 읽은
+/// 쪽을 경로로 잇기 때문에, 한쪽은 `a/base.dart`로 열거되고 다른 쪽은
+/// `zz/base.dart`로 import하면 이어지지 않는다 — 실제 경로를 함께 적어 잇는다.
+/// 파일 이름(마지막 구성 요소)은 풀지 않는다: 파일 링크는 그 경로로 열거되고 그
+/// 경로로 내용이 해시된다.
+///
+/// 논리 경로와 같거나, 디렉터리를 풀 수 없거나(없는 디렉터리), 실제 자리가 루트
+/// 밖이면 null이다. 링크의 대상이 바뀌면 경로 대응이 든 설정 지문이 바뀌어 모든
+/// 유닛을 다시 해석하므로, 적어 둔 실제 경로가 낡은 채 쓰이지 않는다.
+String? _realSourcePath(
+  String fullName,
+  String root,
+  _KeyCoverage keyCoverage,
+) {
+  final path = p.normalize(p.absolute(fullName));
+  final directory = keyCoverage.canonicalDirectory(p.dirname(path));
+  final base = keyCoverage.canonicalDirectory(p.normalize(p.absolute(root)));
+  if (directory == null || base == null) return null;
+  final real = _relativeSourcePath(p.join(directory, p.basename(path)), base);
+  return real == _relativeSourcePath(fullName, root) ? null : real;
 }
 
 /// 라이브러리가 의존하는 라이브러리의 **소스 경로** 집합이다.
@@ -1163,6 +1218,10 @@ Future<_UnitFacts?> _resolveUnitFacts({
   final pending = <LibraryElement>[];
   void addFile(String fullName, {required bool fileScheme}) {
     final path = _relativeSourcePath(fullName, root);
+    // 링크 별칭으로 읽은 파일은 실제 경로로도 의존을 적는다 — 그 파일이 다른
+    // 경로로 열거돼 바뀌었을 때 역방향 폐쇄가 이 유닛에 닿는다.
+    final real = _realSourcePath(fullName, root, keyCoverage);
+    if (real != null) dependencies.add(real);
     if (path == null) {
       // 루트 밖 `file:` 파일은 캐시 키가 열거하지 않는다. package config가 가리키는
       // 의존 패키지의 `package:` 파일은 키가 그 라이브러리 디렉터리를 순회해 덮지만,
@@ -1229,12 +1288,12 @@ Future<_UnitFacts?> _resolveUnitFacts({
     if (declared == null || declared.isEmpty) continue;
     final uri = Uri.tryParse(declared);
     if (uri == null || uri.scheme.isNotEmpty || uri.path.isEmpty) continue;
-    final source = _relativeSourcePath(
-      p.joinAll([p.dirname(unit.path), ...uri.path.split('/')]),
-      root,
-    );
+    final target = p.joinAll([p.dirname(unit.path), ...uri.path.split('/')]);
+    final source = _relativeSourcePath(target, root);
     if (source == null || source == host) continue;
     dependencies.add(source);
+    final real = _realSourcePath(target, root, keyCoverage);
+    if (real != null) dependencies.add(real);
   }
   // part는 라이브러리 경계 안의 의존이다. part 하나가 바뀌면 라이브러리 전체
   // (호스트와 나머지 part)를 다시 해석해야 한다.
@@ -1423,6 +1482,9 @@ final class _KeyCoverage {
     }
     return false;
   }
+
+  /// [directory]의 링크를 모두 푼 실제 디렉터리다. 없으면 null이다.
+  String? canonicalDirectory(String directory) => _canonical(directory);
 
   String? _canonical(String directory) =>
       _canonicalDirectories.putIfAbsent(directory, () {
@@ -1780,6 +1842,7 @@ final class _UnitFacts {
   const _UnitFacts({
     required this.source,
     required this.librarySource,
+    required this.libraryRealSource,
     required this.libraryId,
     required this.nodes,
     required this.edges,
@@ -1807,6 +1870,10 @@ final class _UnitFacts {
   /// 이 유닛이 속한 라이브러리의 **소스 경로**다(part는 호스트 라이브러리).
   /// 루트 밖이면 null이고, 그때는 무효화 단위로 쓰지 않는다.
   final String? librarySource;
+
+  /// [librarySource]의 디렉터리 링크를 모두 푼 실제 경로다([_realSourcePath]).
+  /// 논리 경로와 같으면 null이다.
+  final String? libraryRealSource;
 
   /// 이 유닛이 속한 라이브러리 ID다(노드·간선 ID의 근거, package URI 가능).
   final String libraryId;
@@ -1893,6 +1960,7 @@ final class _UnitFacts {
     'inheritedRoots': inheritedRoots,
     'library': libraryId,
     'libraryFacts': libraryFacts.toJson(),
+    'libraryRealSource': ?libraryRealSource,
     'librarySource': librarySource,
     'mainEntry': mainEntry,
     'nodes': [for (final node in nodes) _nodeJson(node)],
@@ -1931,6 +1999,7 @@ final class _UnitFacts {
       return _UnitFacts(
         source: source,
         librarySource: value['librarySource'] as String?,
+        libraryRealSource: value['libraryRealSource'] as String?,
         libraryId: libraryId,
         nodes: [
           for (final node in nodes) _nodeFromJson(node as Map<String, Object?>),
@@ -3628,8 +3697,12 @@ const _cacheSchemaVersion = 9;
 // v46은 파일 목록과 내용, 그리고 전체 키에만 건너뛴 중복 링크를 넣어, package
 // config의 패키지 루트가 거치는 링크(`.dep -> a`)나 중복 링크(`zz -> a`)의 대상을
 // 이미 열거된 다른 디렉터리로 바꾼 뒤에도 낡은 결과를 재사용했다.
-const _cacheIdentity =
-    'dartograph-analysis-$toolVersion-cache-v47-path-mappings';
+// 자기 패키지의 라이브러리 디렉터리(`packageUri`)가 거치는 링크도 대응으로 넣고,
+// 유닛 사실은 링크 별칭으로 읽은 의존을 실제 경로로도 적는다(v48). v47은 자기
+// 패키지를 대응 기록 전에 건너뛰어 `packageUri: lib/src/.generated/`의 대상을
+// 바꾼 뒤에도 낡은 결과를 재사용했고, v47 유닛 사실은 `zz/base.dart`로 import한
+// 유닛을 바뀐 `a/base.dart`와 잇지 못한다.
+const _cacheIdentity = 'dartograph-analysis-$toolVersion-cache-v48-real-paths';
 
 /// 캐시 키를 계산하지 않는 경로에서 analyzer보다 먼저 분석 입력을 열거한다.
 ///
@@ -3834,14 +3907,19 @@ Future<List<File>> _analysisInputFiles(
           target: dependencyRoot.path,
         ));
       }
-      if (p.equals(dependencyRoot.path, packageRoot.path)) continue;
-      addFile(File(p.join(dependencyRoot.path, 'pubspec.yaml')));
-      addFile(File(p.join(dependencyRoot.path, 'analysis_options.yaml')));
-      // pub-cache 의존은 버전·커밋 단위로 내용이 고정된다 — rootUri 경로 자체가
-      // 지문이 되므로 `lib/` 전체를 해시하지 않는다. 무관한 패키지 파일 변경이
-      // 아니라 버전이 바뀔 때만 무효화된다. path dep처럼 내용이 변하는 의존은
-      // 그대로 `lib/` 전체를 지문에 넣는다.
-      if (isContentLockedDependency(dependencyRoot.path)) continue;
+      // 자기 패키지의 파일은 루트 순회가 이미 열거했다. 그래도 라이브러리
+      // 디렉터리의 대응은 아래에서 적는다 — `packageUri: lib/src/.generated/`의
+      // `.generated`가 링크면 `package:app/…`가 묶이는 파일을 그 대상이 정한다.
+      final self = p.equals(dependencyRoot.path, packageRoot.path);
+      if (!self) {
+        addFile(File(p.join(dependencyRoot.path, 'pubspec.yaml')));
+        addFile(File(p.join(dependencyRoot.path, 'analysis_options.yaml')));
+        // pub-cache 의존은 버전·커밋 단위로 내용이 고정된다 — rootUri 경로 자체가
+        // 지문이 되므로 `lib/` 전체를 해시하지 않는다. 무관한 패키지 파일 변경이
+        // 아니라 버전이 바뀔 때만 무효화된다. path dep처럼 내용이 변하는 의존은
+        // 그대로 `lib/` 전체를 지문에 넣는다.
+        if (isContentLockedDependency(dependencyRoot.path)) continue;
+      }
       // `package:` URI가 해석되는 디렉터리다(packageUri, 보통 `lib/`).
       final library = Directory(
         p.join(
@@ -3863,6 +3941,7 @@ Future<List<File>> _analysisInputFiles(
           target: resolvedLibrary.path,
         ));
       }
+      if (self) continue;
       addDirectory(
         resolvedLibrary,
         inside ? root : dependencyRoot.path,
