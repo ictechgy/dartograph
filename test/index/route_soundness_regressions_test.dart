@@ -225,6 +225,18 @@ Future<void> run() async {
   }
   await d.request('/orders');
 }
+''',
+        });
+        expectUnknownBase(factIn(result, 'run'), '/orders');
+        expect(factIn(result, 'run')['method'], isNull);
+        expect(factIn(result, 'run')['methodDynamic'], isTrue);
+      },
+    );
+
+    test('a write through a for-in pattern variable drops the base', () async {
+      final result = await scan({
+        'lib/a.dart': '''
+import 'package:dio/dio.dart';
 
 Future<void> byPattern() async {
   final d = Dio(BaseOptions(baseUrl: 'https://old.example.test/v1'));
@@ -234,14 +246,9 @@ Future<void> byPattern() async {
   await d.get('/orders');
 }
 ''',
-        });
-        for (final symbol in ['run', 'byPattern']) {
-          expectUnknownBase(factIn(result, symbol), '/orders');
-        }
-        expect(factIn(result, 'run')['method'], isNull);
-        expect(factIn(result, 'run')['methodDynamic'], isTrue);
-      },
-    );
+      });
+      expectUnknownBase(factIn(result, 'byPattern'), '/orders');
+    });
 
     test('a write through a dynamic receiver drops the literal base', () async {
       final result = await scan({
@@ -551,6 +558,8 @@ Future<void> run() async {
       expect(fact['methodDynamic'], isTrue);
     });
 
+    // 사례마다 따로 스캔한다 — 한 사례가 켠 "누구의 것인지 모르는 쓰기"가 다른
+    // 사례의 누락을 가리면 안 된다.
     test('a field assigned through its receiver is an alias', () async {
       final result = await scan({
         'lib/a.dart': '''
@@ -568,7 +577,16 @@ Future<void> run(Box box) async {
   await d.request('/orders');
 }
 ''',
-        'lib/cascade.dart': '''
+      });
+      final fact = factIn(result, 'run');
+      expectUnknownBase(fact, '/orders');
+      expect(fact['method'], isNull);
+      expect(fact['methodDynamic'], isTrue);
+    });
+
+    test('a field assigned in a cascade is an alias', () async {
+      final result = await scan({
+        'lib/a.dart': '''
 import 'package:dio/dio.dart';
 
 class Crate {
@@ -582,7 +600,13 @@ Future<void> byCascade(Crate crate) async {
   await d.get('/orders');
 }
 ''',
-        'lib/unseen.dart': '''
+      });
+      expectUnknownBase(factIn(result, 'byCascade'), '/orders');
+    });
+
+    test('a field assigned through a dynamic receiver is an alias', () async {
+      final result = await scan({
+        'lib/a.dart': '''
 import 'package:dio/dio.dart';
 
 class Shelf {
@@ -597,11 +621,6 @@ Future<void> byDynamic(Shelf shelf, dynamic same) async {
 }
 ''',
       });
-      final fact = factIn(result, 'run');
-      expectUnknownBase(fact, '/orders');
-      expect(fact['method'], isNull);
-      expect(fact['methodDynamic'], isTrue);
-      expectUnknownBase(factIn(result, 'byCascade'), '/orders');
       expectUnknownBase(factIn(result, 'byDynamic'), '/orders');
     });
 
@@ -690,6 +709,8 @@ class B extends A {}
           'lib/a.dart': '''
 import 'package:dio/dio.dart';
 
+final clean = Dio(BaseOptions(baseUrl: 'https://clean.example.test/v1'));
+
 Future<void> run() async {
   final opts = BaseOptions(baseUrl: 'https://old.example.test/v1');
   final d = Dio(opts);
@@ -698,11 +719,28 @@ Future<void> run() async {
     ..options.method = 'POST';
   await d.request('/orders');
 }
-''',
-          'lib/replace.dart': '''
-import 'package:dio/dio.dart';
 
-BaseOptions make() => BaseOptions();
+Future<void> control() => clean.request('/orders');
+''',
+        });
+        final fact = factIn(result, 'run');
+        expectUnknownBase(fact, '/orders');
+        expect(fact['method'], isNull);
+        expect(fact['methodDynamic'], isTrue);
+        // 설정을 나누지 않는 dio는 그대로다(대조군).
+        final kept = factIn(result, 'control');
+        expect(kept['channel'], '/v1/orders');
+        expect(kept['authority'], 'clean.example.test');
+        expect(kept['method'], 'GET');
+      },
+    );
+
+    test(
+      'a cascade on a project subclass may write options it shares',
+      () async {
+        final result = await scan({
+          'lib/a.dart': '''
+import 'package:dio/dio.dart';
 
 class AppDio extends DioForNative {
   AppDio() : super(shared);
@@ -718,10 +756,6 @@ void configure() {
 Future<void> other() => viaShared.get('/orders');
 ''',
         });
-        final fact = factIn(result, 'run');
-        expectUnknownBase(fact, '/orders');
-        expect(fact['method'], isNull);
-        expect(fact['methodDynamic'], isTrue);
         // 프로젝트 하위 타입의 생성자는 설정을 누구와 나눠 쓰는지 모른다.
         expectUnknownBase(factIn(result, 'other'), '/orders');
       },

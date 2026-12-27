@@ -87,6 +87,15 @@ Dart SDK `Uri` 동작(3.13.3 실행 확인): `Uri.parse`는 점 세그먼트를 
   cascade는 `Dio()`·`Dio(BaseOptions(…))`의 직접 절일 때만 새 객체의 초기 설정이다 —
   `Dio(opts)..options.baseUrl = …`는 `opts`를 쓴 것이고, cascade 안 콜백의 쓰기는 그대로
   쓰기이며, 프로젝트 하위 타입 생성식의 cascade는 누구의 것인지 모르는 쓰기다.
+  dio가 어느 클라이언트인지와 어느 `BaseOptions` 객체를 드는지는 따로 따진다 — 새로 만든
+  dio도 남이 드는 설정 객체를 들 수 있다. `Dio(d.options)`, `e.options = opts`,
+  `e.options = d.options`, 쓰기 전에 설정을 붙이는 cascade(`Dio()..options = opts
+  ..options.baseUrl = …`)는 객체를 나눠 쓰므로, `e.options.baseUrl = …`은 `d`와 `opts`로
+  만든 모든 dio의 base·동사도 버린다(아무것도 나누지 않는 dio는 그대로다). 설정 객체가
+  어디서 왔는지 따라갈 수 없으면(`BaseOptions` 변수의 별칭, 함수 결과, 생성자 매개변수,
+  프로젝트 하위 타입 `AppDio() : super(opts)`) 누구의 것인지 모르는 쓰기다. 수신 객체의
+  타입이 타입 매개변수(`T extends Dio`)이거나 `baseUrl`을 선언한 mixin(`OptionsMixin`)인
+  쓰기, extension·하위 타입 안에서 `this`의 `options`·`baseUrl`·`method`를 쓰는 쓰기도 같다.
   query·fragment가 있는 base URL은 뒤에 붙는 경로를 삼키므로 dynamic이다(값으로 시작하는
   경로 `'$p/items'`도 같다). 테스트를
   제외한 출력에서는 테스트 파일의 쓰기를 보지 않는다. 미상 base 뒤 경로가 `/`로 시작하면 base, 상대면 dynamic과

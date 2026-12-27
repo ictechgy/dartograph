@@ -145,6 +145,21 @@ final class _RouteScan {
   /// 않은 쪽이다.
   final dioOwned = <Element>{};
 
+  /// dio 변수의 설정 객체와 같은 객체일 수 있는 변수다. `Dio(opts)`·
+  /// `e.options = opts`의 `opts`(BaseOptions 변수)와 `Dio(d.options)`·
+  /// `e.options = d.options`의 `d`(dio 변수)다. dio의 신원(어느 클라이언트인가)과
+  /// 그 설정 객체의 공유는 따로 따진다 — 새로 만든 dio도 남의 설정 객체를 들 수
+  /// 있다.
+  final dioOptionsLinks = <VariableElement, Set<VariableElement>>{};
+
+  /// 설정 객체가 어디서 왔는지 따라갈 수 없는 dio 변수다(`Dio(make())`, 프로젝트
+  /// 하위 타입의 생성자).
+  final dioOptionsOpaque = <VariableElement>{};
+
+  /// 설정 객체의 내용(`x.options.baseUrl = …`)이 쓰인 dio 변수다. 그 쓰기는
+  /// [dioOptionsLinks]로 이어진 변수의 설정도 바꾼다.
+  final dioContentWritten = <VariableElement>{};
+
   /// 누구의 것인지 모르는 dio 설정 쓰기가 있었다 — 모든 리터럴 base를 버린다.
   var dioGlobalUnknown = false;
 
@@ -183,6 +198,19 @@ final class _RouteScan {
       if (!includeTests && _isTestUnit(unit.path)) continue;
       unit.unit.accept(_Prepass(this));
     }
+    // 설정 객체의 내용을 쓴 dio와 같은 객체를 들 수 있는 변수도 쓰인 것이다.
+    // 출처를 모르는 설정 객체의 쓰기는 누구의 것인지 모른다.
+    final pending = [...dioContentWritten];
+    final spread = <VariableElement>{};
+    while (pending.isNotEmpty) {
+      final variable = pending.removeLast();
+      if (!spread.add(variable)) continue;
+      if (dioOptionsOpaque.contains(variable)) dioGlobalUnknown = true;
+      for (final linked in dioOptionsLinks[variable] ?? const {}) {
+        markConfigWrite(linked);
+        pending.add(linked);
+      }
+    }
     // 자기 객체를 혼자 가진다고 증명된 변수를 거친 쓰기만 그 변수 하나를
     // 무효화한다. 별칭·주입받은 변수·값의 출처를 보지 못한 변수를 거친 쓰기는
     // 누구의 것인지 모른다 — 모든 리터럴 base를 버린다.
@@ -193,6 +221,23 @@ final class _RouteScan {
           dioUnseenWrites.contains(variable.name),
     )) {
       dioGlobalUnknown = true;
+    }
+  }
+
+  /// [variable]을 거친 설정 쓰기를 적는다.
+  void markConfigWrite(VariableElement? variable) {
+    // Dio 하위 타입 안의 `options` 필드처럼 라이브러리 필드면 어느 인스턴스인지
+    // 모른다. 매개변수로 받은 객체도 호출자가 넘긴 어느 인스턴스인지 모른다.
+    // 하위 타입이 getter로 재정의한 필드는 그 getter가 돌려주는 다른 객체를
+    // 가리킬 수 있다(`Dio get x => shared`).
+    if (variable == null ||
+        variable is FormalParameterElement ||
+        isFromPackage(variable, 'dio') ||
+        declarations.isOverridden(variable)) {
+      dioGlobalUnknown = true;
+    } else {
+      dioMutated.add(variable);
+      dioConfigWritten.add(variable);
     }
   }
 
@@ -408,6 +453,65 @@ final class _RouteScan {
   }
 }
 
+/// 새 dio를 만드는 package:dio의 생성자가 속한 타입이다.
+const _dioConstructors = {'Dio', 'DioForNative', 'DioForBrowser'};
+
+/// [node]가 package:dio가 선언한 [names] 타입의 생성자 호출인지다.
+bool _constructs(InstanceCreationExpression node, Set<String> names) {
+  final type = node.constructorName.element?.enclosingElement;
+  return type != null &&
+      isFromPackage(type, 'dio') &&
+      names.contains(type.name);
+}
+
+/// [type]의 인터페이스다. 타입 매개변수는 상한을 따라간다(`T extends Dio`).
+InterfaceElement? _interfaceOf(DartType? type) {
+  final element = _boundOf(type)?.element;
+  return element is InterfaceElement ? element : null;
+}
+
+/// 타입 매개변수면 그 상한이다(상한이 또 타입 매개변수면 끝까지 따라간다).
+DartType? _boundOf(DartType? type) {
+  var current = type;
+  final seen = <Element>{};
+  while (current is TypeParameterType && seen.add(current.element)) {
+    current = current.bound;
+  }
+  return current;
+}
+
+/// [type]이 package:dio `Dio` 계열인지다.
+bool _isDio(DartType? type) =>
+    hasPackageSupertype(_interfaceOf(type), 'dio', const {'Dio'});
+
+/// `d.options`처럼 dio의 설정 객체를 읽는 식이면 그 dio 식이다.
+Expression? _optionsHolder(Expression node) {
+  final holder = switch (node) {
+    PropertyAccess(:final propertyName) when propertyName.name == 'options' =>
+      node.realTarget,
+    PrefixedIdentifier(:final identifier) when identifier.name == 'options' =>
+      node.prefix,
+    _ => null,
+  };
+  return holder != null && _isDio(holder.staticType) ? holder : null;
+}
+
+/// dio의 설정 객체가 어디서 왔는지다.
+final class _OptionsSource {
+  /// 방금 만든 객체다 — 다른 누구도 볼 수 없다.
+  const _OptionsSource.fresh() : variable = null, opaque = false;
+
+  /// 따라갈 수 없는 식이다.
+  const _OptionsSource.opaque() : variable = null, opaque = true;
+
+  /// [variable]이 드는(BaseOptions 변수), 또는 [variable]의 dio가 드는 객체다.
+  const _OptionsSource.sharedWith(VariableElement this.variable)
+    : opaque = false;
+
+  final VariableElement? variable;
+  final bool opaque;
+}
+
 /// 생성 파일은 그래프와 같은 목록([generatedDartSuffixes])으로 판정한다.
 bool _isGenerated(String path) => isGeneratedDartPath(path);
 
@@ -457,147 +561,288 @@ final class _Prepass extends RecursiveAstVisitor<void> {
     final (target, name) = switch (left) {
       PropertyAccess() => (left.realTarget, left.propertyName.name),
       PrefixedIdentifier() => (left.prefix, left.identifier.name),
+      SimpleIdentifier() => (null, left.name),
       _ => (null, null),
     };
     if (target != null && name != null) {
       _propertyWrite(node, target, name);
       // 수신 객체를 해석하지 못하면 어느 필드에 무엇이 담기는지 모른다.
       if (node.writeElement == null) scan.dioUnseenWrites.add(name);
+    } else if (name != null) {
+      _implicitWrite(node, name);
     }
     // `box.client = d`처럼 수신 객체가 명시된 필드 대입도 그 필드의 값을 바꾼다.
     _variableWrite(node);
     super.visitAssignmentExpression(node);
   }
 
-  void _propertyWrite(AstNode node, Expression target, String name) {
-    final type = target.staticType?.element;
+  /// 수신 객체가 적힌 `target.name = …`이다.
+  ///
+  /// 판정은 수신 객체의 정적 타입으로 한다. 타입 매개변수는 상한으로 본다
+  /// (`T extends Dio`). 정적 타입이 dio 설정 타입의 상위 타입이면(`OptionsMixin`)
+  /// 그 객체가 `BaseOptions`일 수 있다 — 쓰인 setter를 package:dio가 선언했는지로
+  /// 가린다.
+  void _propertyWrite(
+    AssignmentExpression node,
+    Expression target,
+    String name,
+  ) {
+    if (!_rewrittenProperties.contains(name) && name != 'options') return;
+    final staticType = _boundOf(target.staticType);
+    final element = staticType?.element;
+    final type = element is InterfaceElement ? element : null;
     if (_rewrittenProperties.contains(name) &&
-        type is InterfaceElement &&
         hasPackageSupertype(type, 'dio', const {'RequestOptions'})) {
       scan.rewrites.update(name, (n) => n + 1, ifAbsent: () => 1);
       return;
     }
+    if (name == 'path') return;
     // dynamic 수신 객체의 `baseUrl`·`method` 쓰기와 `options` 교체는 dio 설정일
     // 수 있다 — 어느 객체인지 모른다.
-    if ((name == 'baseUrl' || name == 'method' || name == 'options') &&
-        target.staticType is DynamicType) {
+    if (staticType is DynamicType || staticType is InvalidType) {
       scan.dioGlobalUnknown = true;
       return;
     }
-    final isBase = hasPackageSupertype(
-      type is InterfaceElement ? type : null,
-      'dio',
-      const {'BaseOptions'},
-    );
-    if ((name == 'baseUrl' || name == 'method') && isBase) {
+    if (name == 'options') {
+      if (hasPackageSupertype(type, 'dio', const {'Dio'})) {
+        _replaceOptions(node, target);
+      }
+    } else if (hasPackageSupertype(type, 'dio', const {'BaseOptions'})) {
       _markOwner(node, target);
-    } else if (name == 'options' &&
-        hasPackageSupertype(
-          type is InterfaceElement ? type : null,
-          'dio',
-          const {'Dio'},
-        )) {
-      _mark(node, target);
+    } else {
+      _undeclaredReceiver(node, name);
     }
   }
 
-  /// `x.options.baseUrl =`은 dio 변수 x를, `options.baseUrl =`(BaseOptions
-  /// 변수)은 그 변수를 표시한다.
-  void _markOwner(AstNode node, Expression target) {
-    final options = target.unParenthesized;
-    final owner = switch (options) {
-      PropertyAccess(:final propertyName) when propertyName.name == 'options' =>
-        options.realTarget,
-      PrefixedIdentifier(:final identifier) when identifier.name == 'options' =>
-        options.prefix,
-      _ => options,
-    };
-    _mark(node, owner);
-  }
-
-  void _mark(AstNode node, Expression target) {
-    final cascade = node.parent;
-    if (cascade is CascadeExpression && identical(cascade.target, target)) {
-      _markCascadeTarget(target.unParenthesized);
-      return;
-    }
-    _markVariable(referencedVariable(target));
-  }
-
-  /// cascade 대상 [created]의 설정을 그 cascade의 절이 쓴다.
-  ///
-  /// `Dio()..options.baseUrl = …`와 `Dio(BaseOptions(…))..options.baseUrl = …`,
-  /// `BaseOptions()..baseUrl = …`는 방금 만든 객체의 초기 설정이다 — 다른 변수가
-  /// 그 객체를 볼 수 없다. `Dio(opts)..options.baseUrl = …`는 `opts`를 나눠 쓰는
-  /// 다른 dio도 바꾸므로 `opts`를 쓴 것으로 적는다. package:dio의 생성자가 아니면
-  /// (프로젝트 하위 타입·factory) 새 객체인지, 설정을 나눠 쓰는지 모른다.
-  void _markCascadeTarget(Expression created) {
-    if (created is! InstanceCreationExpression) {
-      _markVariable(referencedVariable(created));
-      return;
-    }
-    final type = created.constructorName.element?.enclosingElement;
-    if (type == null || !isFromPackage(type, 'dio')) {
-      scan.dioGlobalUnknown = true;
-      return;
-    }
-    if (type.name == 'BaseOptions') return;
-    final options = _positional(created.argumentList, 0)?.unParenthesized;
-    if (options == null) return;
-    if (options is InstanceCreationExpression) {
-      final optionsType = options.constructorName.element?.enclosingElement;
-      if (optionsType != null &&
-          isFromPackage(optionsType, 'dio') &&
-          optionsType.name == 'BaseOptions') {
-        return;
+  /// 수신 객체가 없는 `name = …`이다 — Dio·BaseOptions의 하위 타입·mixin·
+  /// extension 안에서 `this`의 설정을 쓴다. 어느 인스턴스인지 모른다.
+  void _implicitWrite(AssignmentExpression node, String name) {
+    if (!_rewrittenProperties.contains(name) && name != 'options') return;
+    final written = node.writeElement?.baseElement;
+    final owner = written is SetterElement ? written.enclosingElement : null;
+    if (owner is! InterfaceElement) return;
+    if (_rewrittenProperties.contains(name) &&
+        hasPackageSupertype(owner, 'dio', const {'RequestOptions'})) {
+      scan.rewrites.update(name, (n) => n + 1, ifAbsent: () => 1);
+    } else if (name == 'options') {
+      if (hasPackageSupertype(owner, 'dio', const {'Dio'})) {
+        scan.dioGlobalUnknown = true;
+      }
+    } else if (name != 'path') {
+      if (hasPackageSupertype(owner, 'dio', const {'BaseOptions'})) {
+        scan.dioGlobalUnknown = true;
+      } else {
+        _undeclaredReceiver(node, name);
       }
     }
-    _markVariable(referencedVariable(options));
   }
 
-  /// [variable]을 거친 설정 쓰기를 적는다.
-  void _markVariable(VariableElement? variable) {
-    // Dio 하위 타입 안의 `options` 필드처럼 라이브러리 필드면 어느 인스턴스인지
-    // 모른다. 매개변수로 받은 객체도 호출자가 넘긴 어느 인스턴스인지 모른다.
-    // 하위 타입이 getter로 재정의한 필드는 그 getter가 돌려주는 다른 객체를
-    // 가리킬 수 있다(`Dio get x => shared`).
-    if (variable == null ||
-        variable is FormalParameterElement ||
-        isFromPackage(variable, 'dio') ||
-        scan.declarations.isOverridden(variable)) {
-      scan.dioGlobalUnknown = true;
+  /// `baseUrl`·`method`를 쓰는데 수신 객체의 타입이 `BaseOptions`도
+  /// `RequestOptions`도 아니다. package:dio가 선언한 setter면(`OptionsMixin`의
+  /// `baseUrl`) 그 객체는 둘 중 어느 것일 수 있다. 요청마다 주는 `Options`는
+  /// 클라이언트 설정이 아니다.
+  void _undeclaredReceiver(AssignmentExpression node, String name) {
+    final written = node.writeElement?.baseElement;
+    if (written is! SetterElement || !isFromPackage(written, 'dio')) return;
+    if (written.enclosingElement.name == 'Options') return;
+    scan.rewrites.update(name, (n) => n + 1, ifAbsent: () => 1);
+    scan.dioGlobalUnknown = true;
+  }
+
+  /// BaseOptions 식 [target]의 `baseUrl`·`method` 쓰기다. `x.options.baseUrl =`은
+  /// dio x가 드는 설정 객체의 내용을, `options.baseUrl =`(BaseOptions 변수)은 그
+  /// 변수의 객체를 쓴다.
+  void _markOwner(AssignmentExpression node, Expression target) {
+    final dio = _optionsHolder(target.unParenthesized);
+    if (dio == null) {
+      _writeOptions(node, target);
     } else {
-      scan.dioMutated.add(variable);
-      scan.dioConfigWritten.add(variable);
+      _writeContent(node, dio);
     }
   }
 
-  /// dio·BaseOptions 타입 변수 [variable]에 [value]가 담긴다. 새 생성식이 아니면
-  /// 다른 변수와 같은 객체를 가리킬 수 있다.
+  /// [node]가 방금 만든 객체 [target]의 cascade 절이면 그 생성식이다.
+  InstanceCreationExpression? _cascadeCreation(
+    AstNode node,
+    Expression target,
+  ) {
+    final cascade = node.parent;
+    final created = target.unParenthesized;
+    return cascade is CascadeExpression &&
+            identical(cascade.target, target) &&
+            created is InstanceCreationExpression
+        ? created
+        : null;
+  }
+
+  /// BaseOptions 식 [target] 자신의 쓰기다.
+  void _writeOptions(AssignmentExpression node, Expression target) {
+    final created = _cascadeCreation(node, target);
+    if (created == null) {
+      scan.markConfigWrite(referencedVariable(target));
+    } else if (!_createsNewOptions(created)) {
+      // `BaseOptions()..baseUrl = …`는 방금 만든 객체의 초기 설정이다. factory는
+      // 이미 있는 객체를 돌려줄 수 있다.
+      scan.dioGlobalUnknown = true;
+    }
+  }
+
+  /// dio 식 [dio]가 드는 설정 객체의 내용 쓰기다(`dio.options.baseUrl = …`).
+  void _writeContent(AssignmentExpression node, Expression dio) {
+    final created = _cascadeCreation(node, dio);
+    if (created == null) {
+      final variable = referencedVariable(dio);
+      scan.markConfigWrite(variable);
+      if (variable != null) scan.dioContentWritten.add(variable);
+      return;
+    }
+    // 방금 만든 dio의 cascade다. 이 절에 이르렀을 때 붙어 있는 설정 객체를 쓴다 —
+    // `Dio()..options.baseUrl = …`는 새 객체를, `Dio(opts)..`와
+    // `Dio()..options = opts..options.baseUrl = …`는 `opts`를 쓴다.
+    final source = _cascadeSource(node.parent! as CascadeExpression, node);
+    final shared = source.variable;
+    if (source.opaque) {
+      scan.dioGlobalUnknown = true;
+    } else if (shared != null) {
+      scan.markConfigWrite(shared);
+      scan.dioContentWritten.add(shared);
+    }
+  }
+
+  /// dio 식 [dio]의 설정 객체를 바꾼다(`dio.options = …`).
+  void _replaceOptions(AssignmentExpression node, Expression dio) {
+    final created = _cascadeCreation(node, dio);
+    if (created != null) {
+      // 방금 만든 dio면 그 dio만 바뀐다. 뒤 절의 쓰기는 [_cascadeSource]가 새로
+      // 붙인 객체에 적용한다. factory는 이미 있는 dio를 돌려줄 수 있다.
+      if (!_createsNewDio(created)) scan.dioGlobalUnknown = true;
+      return;
+    }
+    final variable = referencedVariable(dio);
+    scan.markConfigWrite(variable);
+    if (variable == null) return;
+    _attach(
+      variable,
+      node.operator.lexeme == '='
+          ? _optionsSource(node.rightHandSide)
+          : const _OptionsSource.opaque(),
+    );
+  }
+
+  /// dio 변수 [variable]이 [source]의 설정 객체를 든다.
+  void _attach(VariableElement variable, _OptionsSource source) {
+    final shared = source.variable;
+    if (source.opaque) {
+      scan.dioOptionsOpaque.add(variable);
+    } else if (shared != null) {
+      scan.dioOptionsLinks.putIfAbsent(variable, () => {}).add(shared);
+    }
+  }
+
+  /// 설정 객체를 주는 식 [value]의 출처다(`Dio(value)`, `x.options = value`).
+  _OptionsSource _optionsSource(Expression? value) {
+    // 인자가 없으면 dio가 새 `BaseOptions()`를 만든다.
+    if (value == null) return const _OptionsSource.fresh();
+    var node = value.unParenthesized;
+    if (node is CascadeExpression) node = node.target.unParenthesized;
+    if (node is NullLiteral) return const _OptionsSource.fresh();
+    if (node is InstanceCreationExpression) {
+      return _createsNewOptions(node)
+          ? const _OptionsSource.fresh()
+          : const _OptionsSource.opaque();
+    }
+    final holder = _optionsHolder(node);
+    final variable = referencedVariable(holder ?? node);
+    return variable == null || isFromPackage(variable, 'dio')
+        ? const _OptionsSource.opaque()
+        : _OptionsSource.sharedWith(variable);
+  }
+
+  /// cascade [cascade]의 절 [before]에 이르렀을 때(null이면 끝났을 때) 방금 만든
+  /// dio에 붙어 있는 설정 객체의 출처다.
+  _OptionsSource _cascadeSource(CascadeExpression cascade, [AstNode? before]) {
+    final created = cascade.target.unParenthesized;
+    // 프로젝트 하위 타입의 생성자는 설정을 누구와 나눠 쓰는지 모른다
+    // (`AppDio() : super(shared)`).
+    var source =
+        created is InstanceCreationExpression &&
+            _constructs(created, _dioConstructors)
+        ? _optionsSource(_positional(created.argumentList, 0))
+        : const _OptionsSource.opaque();
+    for (final section in cascade.cascadeSections) {
+      if (identical(section, before)) break;
+      if (section is! AssignmentExpression) continue;
+      final left = section.leftHandSide;
+      if (left is PropertyAccess &&
+          left.isCascaded &&
+          left.propertyName.name == 'options') {
+        source = section.operator.lexeme == '='
+            ? _optionsSource(section.rightHandSide)
+            : const _OptionsSource.opaque();
+      }
+    }
+    return source;
+  }
+
+  /// [created]가 새 `BaseOptions` 객체를 만드는지다. package:dio의 생성자거나
+  /// 하위 타입의 생성(비 factory) 생성자다.
+  bool _createsNewOptions(InstanceCreationExpression created) {
+    if (_constructs(created, const {'BaseOptions'})) return true;
+    final constructor = created.constructorName.element;
+    return constructor != null &&
+        !constructor.isFactory &&
+        hasPackageSupertype(constructor.enclosingElement, 'dio', const {
+          'BaseOptions',
+        });
+  }
+
+  /// [created]가 새 dio 객체를 만드는지다. package:dio의 생성자(`Dio`는
+  /// factory지만 늘 새 객체를 만든다)거나 하위 타입의 생성(비 factory) 생성자다.
+  bool _createsNewDio(InstanceCreationExpression created) {
+    if (_constructs(created, _dioConstructors)) return true;
+    final constructor = created.constructorName.element;
+    return constructor != null &&
+        !constructor.isFactory &&
+        hasPackageSupertype(constructor.enclosingElement, 'dio', const {'Dio'});
+  }
+
+  /// dio·BaseOptions 타입 변수 [variable]에 [value]가 담긴다. 새 객체를 만드는
+  /// 식이 아니면 다른 변수와 같은 객체를 가리킬 수 있다. 새 dio도 설정 객체는
+  /// 남의 것을 들 수 있어, 그 출처를 따로 적는다.
   void _define(Element? variable, Expression? value) {
     if (variable is! VariableElement || !_isDioConfigType(variable.type)) {
       return;
     }
-    if (value == null || !_isFreshCreation(value)) {
-      scan.dioShared.add(variable);
-    } else {
+    final node = value?.unParenthesized;
+    final created = node is CascadeExpression
+        ? node.target.unParenthesized
+        : node;
+    if (created is NullLiteral) {
       scan.dioOwned.add(variable);
+    } else if (created is! InstanceCreationExpression) {
+      scan.dioShared.add(variable);
+    } else if (_createsNewOptions(created)) {
+      scan.dioOwned.add(variable);
+    } else if (_createsNewDio(created)) {
+      scan.dioOwned.add(variable);
+      _attach(
+        variable,
+        node is CascadeExpression
+            ? _cascadeSource(node)
+            : _constructs(created, _dioConstructors)
+            ? _optionsSource(_positional(created.argumentList, 0))
+            : const _OptionsSource.opaque(),
+      );
+    } else {
+      scan.dioShared.add(variable);
     }
   }
 
-  bool _isDioConfigType(DartType type) {
-    final element = type.element;
-    return element is InterfaceElement &&
-        hasPackageSupertype(element, 'dio', const {'Dio', 'BaseOptions'});
-  }
-
-  /// 새 객체를 만드는 식(`Dio(…)`, `BaseOptions(…)`, 그 cascade)이나 null이다.
-  bool _isFreshCreation(Expression value) {
-    final node = value.unParenthesized;
-    if (node is NullLiteral || node is InstanceCreationExpression) return true;
-    return node is CascadeExpression &&
-        node.target.unParenthesized is InstanceCreationExpression;
-  }
+  bool _isDioConfigType(DartType type) => hasPackageSupertype(
+    _interfaceOf(type),
+    'dio',
+    const {'Dio', 'BaseOptions'},
+  );
 
   @override
   void visitVariableDeclaration(VariableDeclaration node) {
@@ -1050,7 +1295,7 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
     // 프로젝트의 하위 타입 생성자는 인자를 그대로 넘긴다는 보장이 없다 —
     // package:dio가 선언한 생성자만 읽는다.
     if (core is! InstanceCreationExpression ||
-        !_constructs(core, const {'Dio', 'DioForNative', 'DioForBrowser'})) {
+        !_constructs(core, _dioConstructors)) {
       return (base: null, method: null);
     }
     var options = _baseOptions(_positional(core.argumentList, 0));
@@ -1088,6 +1333,8 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
   _OptionsValue _baseOptions(Expression? argument) {
     if (argument == null) return const _OptionsValue(null, 'GET');
     var node = argument.unParenthesized;
+    // `Dio(d.options)`의 설정은 d를 거친 쓰기로도 바뀐다 — 초기식으로 읽지 않는다.
+    if (_optionsHolder(node) != null) return _OptionsValue.unknown;
     final variable = referencedVariable(node);
     if (variable != null) {
       if (scan.dioMutated.contains(variable)) return _OptionsValue.unknown;
@@ -1113,14 +1360,6 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
       base == null ? null : scan.resolver.resolve(base).literal,
       methodLiteral == null ? null : _verb(methodLiteral),
     );
-  }
-
-  /// [node]가 package:dio가 선언한 [names] 타입의 생성자 호출인지다.
-  bool _constructs(InstanceCreationExpression node, Set<String> names) {
-    final type = node.constructorName.element?.enclosingElement;
-    return type != null &&
-        isFromPackage(type, 'dio') &&
-        names.contains(type.name);
   }
 
   String? _verb(String literal) {
