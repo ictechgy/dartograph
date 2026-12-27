@@ -920,10 +920,15 @@ String? _typeDeclarationName(AstNode node) => switch (node) {
 
 /// 스캔한 Dart 파일 전체의 타입 선언을 이름으로 묶은 계층이다.
 ///
-/// 구문만 보므로 이름이 같은 선언은 한 타입으로 합치고, 상위 타입도 절에 적힌
-/// 이름으로 잇는다(import 접두사는 뗀다). 그래서 답은 한쪽으로만 틀린다 —
-/// 재정의가 없는데 있다고 할 수는 있어도, 스캔한 파일 안의 재정의를 놓치지는
-/// 않는다. 스캔 범위 밖(다른 패키지)의 하위 타입은 보지 못한다.
+/// 구문만 보므로 이름이 같은 선언은 한 타입으로 합치고, 하위 타입을 찾을 때는
+/// 상위 타입도 절에 적힌 이름으로 잇는다(import 접두사는 뗀다). 그래서 답은
+/// 한쪽으로만 틀린다 — 재정의가 없는데 있다고 할 수는 있어도, 스캔한 파일 안의
+/// 재정의를 놓치지는 않는다. 스캔 범위 밖(다른 패키지)의 하위 타입은 보지 못한다.
+///
+/// 이름으로 이은 간선은 넉넉한 쪽으로만 쓴다. 어떤 선언을 "이미 깔린 상위 타입"
+/// 이라고 **제외**할 때는 참조가 이 프로젝트의 선언으로 풀린 간선만 따른다
+/// ([_resolvedSupers]) — `class A extends ext.B`의 `ext.B`는 프로젝트의 `B`가
+/// 아니다.
 final class _TypeHierarchy {
   _TypeHierarchy(this._packageRoot, this._packageName);
 
@@ -937,6 +942,9 @@ final class _TypeHierarchy {
   /// 이름별 상위 타입 이름(extends·with·implements·on·별칭 대상)이다.
   final _supers = <String, Set<String>>{};
 
+  /// 이름별 상위 타입 참조다([_supers]와 같은 절, 적힌 자리와 접두사를 함께 둔다).
+  final _superReferences = <String, List<_TypeReference>>{};
+
   /// 이름별 `with` 절과 별칭 대상의 참조다 — 프로젝트 밖 타입은 멤버를 볼 수
   /// 없어, 그 참조가 프로젝트의 선언으로 풀리는지 따로 확인한다.
   final _opaqueCandidates = <String, List<_TypeReference>>{};
@@ -948,6 +956,7 @@ final class _TypeHierarchy {
   final _units = <String, _UnitNames>{};
 
   Map<String, Set<String>>? _subtypes;
+  Map<String, Set<String>>? _projectSupers;
   Map<String, String>? _libraryOfPart;
   final _verdicts = <_VirtualField, bool>{};
 
@@ -959,6 +968,9 @@ final class _TypeHierarchy {
     );
     _units[unitPath] = names;
     _libraryOfPart = null;
+    // import·export가 바뀌면 참조가 풀리는 선언도 바뀐다.
+    _projectSupers = null;
+    _verdicts.clear();
     for (final directive in unit.directives) {
       switch (directive) {
         case ImportDirective():
@@ -1076,18 +1088,20 @@ final class _TypeHierarchy {
     AstNode? body,
   }) {
     _subtypes = null;
+    _projectSupers = null;
     _verdicts.clear();
     names.declared.add(name);
     _declared.update(name, (n) => n + 1, ifAbsent: () => 1);
     final mixedIn = mixins ?? const <NamedType>[];
-    (_opaqueCandidates[name] ??= []).addAll([
-      for (final type in mixedIn)
-        (
-          unit: unitPath,
-          prefix: type.importPrefix?.name.lexeme,
-          name: type.name.lexeme,
-        ),
-    ]);
+    _TypeReference reference(NamedType type) => (
+      unit: unitPath,
+      prefix: type.importPrefix?.name.lexeme,
+      name: type.name.lexeme,
+    );
+    (_opaqueCandidates[name] ??= []).addAll(mixedIn.map(reference));
+    (_superReferences[name] ??= [])
+      ..addAll(supers.map(reference))
+      ..addAll(mixedIn.map(reference));
     (_supers[name] ??= {})
       ..addAll(supers.map((type) => type.name.lexeme))
       ..addAll(mixedIn.map((type) => type.name.lexeme));
@@ -1108,7 +1122,10 @@ final class _TypeHierarchy {
     if (subtypes.isEmpty) return false;
     // 같은 이름의 선언이 여럿이면 하위 타입이 어느 쪽을 잇는지 모른다.
     if (_declared[type]! > 1) return true;
-    final below = _reach(type, _supers);
+    // [type]이 이미 깔고 있는 프로젝트의 선언이다. 이름만으로 이으면
+    // `class A extends ext.B`와 `class B extends A`가 `A → B → A`로 돌아, 하위
+    // 타입 `B`가 `A`의 상위 타입으로 보인다 — 풀린 참조만 따른다.
+    final below = _reach(type, _resolvedSupers());
     for (final subtype in subtypes) {
       final sites = {subtype, ..._reach(subtype, _supers)}..remove(type);
       for (final name in sites) {
@@ -1211,6 +1228,17 @@ final class _TypeHierarchy {
     }
     return true;
   }
+
+  /// 참조가 이 프로젝트의 선언으로 풀리는 상위 타입만 이은 것이다. 프로젝트 밖
+  /// 타입(`extends ext.B`)과 풀지 못한 참조는 잇지 않는다 — 같은 이름의 프로젝트
+  /// 선언과 다른 타입이다.
+  Map<String, Set<String>> _resolvedSupers() => _projectSupers ??= {
+    for (final MapEntry(:key, :value) in _superReferences.entries)
+      key: {
+        for (final reference in value)
+          if (_isProjectType(reference)) reference.name,
+      },
+  };
 
   Map<String, Set<String>> _reversed() {
     final reversed = <String, Set<String>>{};

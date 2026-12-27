@@ -580,6 +580,117 @@ class AliasedOnceChild extends AliasedOnce {}
       });
     });
 
+    // 프로젝트 밖 상위 타입과 이름이 같은 프로젝트 선언이 하위 타입일 때다. 사례마다
+    // 따로 스캔한다. `B().run(db)`는 mixin이 재정의한 `invoices`를 읽는다.
+    const outsideSuper = <String, Map<String, String>>{
+      '접두사로 쓴 상위 타입': {
+        'lib/a.dart': r"""
+import 'package:ext/ext.dart' as ext;
+import 'package:sqflite/sqflite.dart';
+
+class A extends ext.B {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class B extends A with ext.External {}
+""",
+      },
+      '별칭을 거친 mixin': {
+        'lib/a.dart': r"""
+import 'package:ext/ext.dart' as ext;
+import 'package:sqflite/sqflite.dart';
+
+typedef Renamed = ext.External;
+
+class A extends ext.B {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class B extends A with Renamed {}
+""",
+      },
+      '접두사로 쓴 인터페이스와 mixin': {
+        'lib/a.dart': r"""
+import 'package:ext/ext.dart' as ext;
+import 'package:sqflite/sqflite.dart';
+
+class A extends Object with ext.M implements ext.B {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class M extends A with ext.External {}
+
+class B extends A with ext.External {}
+""",
+      },
+      '다른 파일에서 접두사 없이 쓴 상위 타입': {
+        'lib/a.dart': r"""
+import 'package:ext/ext.dart';
+import 'package:sqflite/sqflite.dart';
+
+class A extends B {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+""",
+        'lib/b.dart': r"""
+import 'package:ext/ext.dart' as ext;
+
+import 'a.dart';
+
+class B extends A with ext.External {}
+""",
+      },
+      '프로젝트 밖 상위 타입을 거친 긴 사슬': {
+        'lib/a.dart': r"""
+import 'package:ext/ext.dart' as ext;
+import 'package:sqflite/sqflite.dart';
+
+class Root extends ext.B {}
+
+class A extends Root {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class Middle extends A {}
+
+class B extends Middle with ext.External {}
+""",
+      },
+    };
+    for (final MapEntry(key: name, value: files) in outsideSuper.entries) {
+      test('프로젝트 밖 상위 타입과 이름이 같은 하위 타입의 mixin도 본다: $name', () async {
+        await write('pubspec.yaml', 'name: app\n');
+        for (final MapEntry(key: path, value: content) in files.entries) {
+          await write(path, content);
+        }
+        expect(await channels(), {'A.run': '~table'});
+      });
+    }
+
+    test('프로젝트의 상위 타입이 적용한 mixin은 여전히 필드 아래다', () async {
+      await write('pubspec.yaml', 'name: app\n');
+      await write('lib/a.dart', r"""
+import 'package:ext/ext.dart' as ext;
+import 'package:sqflite/sqflite.dart';
+
+class Root extends ext.B with ext.External {}
+
+class A extends Root {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class Child extends A {}
+""");
+
+      expect(await channels(), {'A.run': 'people'});
+    });
+
     test('프로젝트의 선언으로 풀리는 mixin은 그 멤버만 본다', () async {
       await write('pubspec.yaml', 'name: app\n');
       await write('lib/base.dart', r"""
