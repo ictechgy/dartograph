@@ -391,7 +391,7 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   void visitClassDeclaration(ClassDeclaration node) {
     _visitDeclarationScope(
       () => super.visitClassDeclaration(node),
-      () => _prescanFields(node.body.members),
+      () => _prescanFields(node.body.members, node.namePart),
       ownsAuxFields: true,
     );
   }
@@ -409,7 +409,7 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   void visitEnumDeclaration(EnumDeclaration node) {
     _visitDeclarationScope(
       () => super.visitEnumDeclaration(node),
-      () => _prescanFields(node.body.members),
+      () => _prescanFields(node.body.members, node.namePart),
       ownsAuxFields: true,
     );
   }
@@ -427,7 +427,7 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   void visitExtensionTypeDeclaration(ExtensionTypeDeclaration node) {
     _visitDeclarationScope(
       () => super.visitExtensionTypeDeclaration(node),
-      () => _prescanFields(node.body.members),
+      () => _prescanFields(node.body.members, node.namePart),
       ownsAuxFields: true,
     );
   }
@@ -480,7 +480,21 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   /// 그 생성식은 쓰기 위치가 아니라 선언 본문 스코프에서 해석하므로, 인자가 본문
   /// 어딘가의 매개변수·지역 변수와 같은 이름을 쓰면 승격하지 않는다 —
   /// `C(String name) : ch = MethodChannel(name)`의 `name`은 최상위 상수가 아니다.
-  void _prescanFields(List<ClassMember> members) {
+  ///
+  /// [header]는 선언의 머리다. 머리의 생성자 매개변수도 본문 범위에 이름을 들인다.
+  void _prescanFields(List<ClassMember> members, [ClassNamePart? header]) {
+    // 선언 머리의 생성자가 들이는 이름도 바깥의 같은 이름을 가린다. extension
+    // type의 표현 필드(`extension type C(String name)`)와 머리 생성자의 선언
+    // 매개변수(`class C(final String name)`)는 그 타입의 인스턴스 getter고, 선언하지
+    // 않는 매개변수도 필드 초기식에서는 그 매개변수다. 값은 호출자가 넘긴다.
+    if (header is PrimaryConstructorDeclaration) {
+      for (final parameter in header.formalParameters.parameters) {
+        final name = parameter.name?.lexeme;
+        if (name == null) continue;
+        _declare(name);
+        _opaqueNameScopes.last.add(name);
+      }
+    }
     // 클래스가 직접 선언한 getter·setter·메서드도 바깥의 같은 이름을 가린다.
     // `const name = 'outer';`가 있어도 `String get name => 'actual';`을 선언한
     // 클래스 안의 `name`은 `this.name`이다. 물려받은 멤버는 가리지 않는다
@@ -674,11 +688,17 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   /// 반복은 `update()`가 다시 쓴 `ch`를 읽는다. 그래서 프로젝트 코드를 부를 수
   /// 있는 호출([_mayRunProjectCode])이 하나라도 있으면 본문 앞에서 먼저 잊는다.
   void _visitLoop(List<AstNode> repeated, void Function() visitChildren) {
-    _forgetAssignedIn(repeated);
-    if (_mayRunProjectCode(repeated)) _forgetFieldWritesAcrossCall();
+    _forgetEffectsOf(repeated);
     final before = _snapshotChannels();
     visitChildren();
     _restoreUnchangedChannels(before);
+  }
+
+  /// [nodes]가 이미 실행됐을 수 있는 지점이다 — 그 안의 대입이 쓴 값도, 그 안의
+  /// 호출·`await`·`yield` 동안 다른 코드가 쓴 필드도 믿지 않는다.
+  void _forgetEffectsOf(List<AstNode> nodes) {
+    _forgetAssignedIn(nodes);
+    if (_mayRunProjectCode(nodes)) _forgetFieldWritesAcrossCall();
   }
 
   /// [nodes] 안에 프로젝트 코드를 부를 수 있는 호출이나 `await`가 있는지다.
@@ -733,7 +753,8 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
     return false;
   }
 
-  /// [nodes] 안에서 다시 대입되는 이름(bare 이름과 `this.x`)을 미상으로 내린다.
+  /// [nodes] 안에서 다시 대입되는 이름을 미상으로 내린다. bare 이름과 `this.x`,
+  /// 그리고 다른 수신자를 거친 필드 쓰기(`same.x`, `this`의 별칭일 수 있다)다.
   void _forgetAssignedIn(Iterable<AstNode?> nodes) {
     final assigned = _FunctionAssignments();
     for (final node in nodes) {
@@ -743,7 +764,7 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
       _assignChannel(name, null);
       _assignAuxChannel(name, null);
     }
-    for (final name in assigned.onThis) {
+    for (final name in assigned.fields) {
       _assignField(name, null);
       _assignAuxField(name, null);
     }
@@ -797,7 +818,7 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
     for (final name in assigned.anywhere) {
       _copyChannel(name, from: finallyExit);
     }
-    for (final name in assigned.onThis) {
+    for (final name in assigned.fields) {
       _copyField(name, from: finallyExit);
     }
     // finally 안의 호출·await는 본문이 남긴 필드 값도 잊게 한다.
@@ -840,8 +861,10 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   @override
   void visitSwitchExpression(SwitchExpression node) {
     node.expression.accept(this);
-    _forgetAssignedIn([
-      for (final member in node.cases) member.guardedPattern.whenClause,
+    // 앞 arm의 guard는 다음 arm을 고르기 전에 실행된다 — 거짓이어도 그 대입과
+    // 호출·await의 효과는 다음 arm에 닿는다.
+    _forgetEffectsOf([
+      for (final member in node.cases) ?member.guardedPattern.whenClause,
     ]);
     // 식은 빠짐없이 arm 하나를 고른다 — 어느 arm도 돌지 않는 경로는 없다.
     _visitAlternatives([
@@ -1060,14 +1083,23 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   void visitSwitchStatement(SwitchStatement node) {
     node.expression.accept(this);
     // guard는 arm이 맞는지 정하기 전에 실행된다 — 거짓이면 그 대입이 다음 arm에
-    // 닿는다. guard에서 다시 대입되는 이름은 모든 arm 앞에서 미상이다.
-    _forgetAssignedIn([
+    // 닿는다. guard에서 다시 대입되는 이름은 모든 arm 앞에서 미상이다. guard가
+    // 부른 코드(`case _ when replace():`)가 다시 쓴 필드도 같다.
+    _forgetEffectsOf([
       for (final member in node.members)
-        if (member is SwitchPatternCase) member.guardedPattern.whenClause,
+        if (member is SwitchPatternCase) ?member.guardedPattern.whenClause,
     ]);
-    _visitAlternatives([
+    void visitMembers() => _visitAlternatives([
       for (final member in node.members) () => member.accept(this),
     ]);
+    if (node.members.any((member) => member.labels.isNotEmpty)) {
+      // `continue 라벨`은 한 case가 남긴 상태를 들고 라벨 붙은 case로 들어간다 —
+      // 앞으로도 뒤로도 갈 수 있어 루프와 같다. 어느 case에서든 다시 대입되는
+      // 이름과 호출이 바꿀 수 있는 필드는 모든 case 앞에서 미상이다.
+      _visitLoop(node.members, visitMembers);
+    } else {
+      visitMembers();
+    }
     // 문장 중간의 `break`는 arm의 끝이 아닌 상태로 switch를 나온다.
     if (node.members.any(_BreakFinder.leavesEarly)) {
       _forgetAssignedIn(node.members);
@@ -1139,6 +1171,10 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
         }
       }
     }
+    // `slot ??= (ch = …)`와 `x?.y = (ch = …)`의 우변은 평가되지 않을 수 있다.
+    if (node.operator.lexeme == '??=' || _shortCircuits(left)) {
+      _forgetAssignedIn([node.rightHandSide]);
+    }
     // 다른 수신자를 거친 쓰기(`other.ch = …`, `other..ch = …`)는 `this`의 필드를
     // 쓸 수도 있다(`other`가 `this`의 별칭). 이 함수가 대입해 둔 값을 믿지 않는다.
     final foreign = switch (left) {
@@ -1182,6 +1218,48 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
     }
     super.visitMethodInvocation(node);
     if (!flutterCall) _forgetFieldWritesAcrossCall();
+    // `x?.m(ch = …)`의 인자는 x가 null이면 평가되지 않는다.
+    if (_shortCircuits(node)) _forgetAssignedIn([node.argumentList]);
+  }
+
+  @override
+  void visitIndexExpression(IndexExpression node) {
+    super.visitIndexExpression(node);
+    if (_shortCircuits(node)) _forgetAssignedIn([node.index]);
+  }
+
+  @override
+  void visitCascadeExpression(CascadeExpression node) {
+    super.visitCascadeExpression(node);
+    if (node.isNullAware) _forgetAssignedIn(node.cascadeSections);
+  }
+
+  /// [node]의 선택자 사슬에 `?.`·`?[`가 있어 그 뒤(인자·색인·우변)가 평가되지
+  /// 않을 수 있는지다. 괄호는 그 안에서 사슬을 끝낸다.
+  static bool _shortCircuits(Expression? node) {
+    var current = node;
+    while (true) {
+      switch (current) {
+        case MethodInvocation(:final isNullAware, :final target):
+          if (isNullAware) return true;
+          current = target;
+        case PropertyAccess(:final isNullAware, :final target):
+          if (isNullAware) return true;
+          current = target;
+        case IndexExpression(:final isNullAware, :final target):
+          if (isNullAware) return true;
+          current = target;
+        default:
+          return false;
+      }
+    }
+  }
+
+  /// 제너레이터는 `yield`에서 멈추고, 다시 돌 때까지 다른 코드가 돈다.
+  @override
+  void visitYieldStatement(YieldStatement node) {
+    super.visitYieldStatement(node);
+    _forgetFieldWritesAcrossCall();
   }
 
   @override
@@ -1766,8 +1844,10 @@ class _FunctionAssignments extends RecursiveAstVisitor<void> {
   /// 안쪽 함수 본문에서 다시 대입되는 이름이다.
   final Set<String> nested = {};
 
-  /// `this.x =`·`this..x =`로 다시 대입되는 필드 이름이다([anywhere]에도 든다).
-  final Set<String> onThis = {};
+  /// 다시 대입되는 필드 이름이다. `this.x =`·`this..x =`([anywhere]에도 든다)와,
+  /// 다른 수신자를 거친 `same.x =`·`same..x =`다 — 그 수신자가 `this`의 별칭이면
+  /// (`final same = this;`) 같은 필드를 쓴다.
+  final Set<String> fields = {};
 
   var _depth = 0;
 
@@ -1791,7 +1871,11 @@ class _FunctionAssignments extends RecursiveAstVisitor<void> {
     } else if (left is PropertyAccess &&
         _EnclosingAssignedNames._bindsEnclosing(left, node)) {
       _write(left.propertyName.name);
-      onThis.add(left.propertyName.name);
+      fields.add(left.propertyName.name);
+    } else if (left is PropertyAccess) {
+      fields.add(left.propertyName.name);
+    } else if (left is PrefixedIdentifier) {
+      fields.add(left.identifier.name);
     }
     super.visitAssignmentExpression(node);
   }
@@ -1912,9 +1996,18 @@ class _CallFinder extends RecursiveAstVisitor<void> {
   void visitAwaitExpression(AwaitExpression node) => found = true;
 
   @override
+  void visitYieldStatement(YieldStatement node) => found = true;
+
+  @override
   void visitForStatement(ForStatement node) {
     if (node.awaitKeyword != null) found = true;
     super.visitForStatement(node);
+  }
+
+  @override
+  void visitForElement(ForElement node) {
+    if (node.awaitKeyword != null) found = true;
+    super.visitForElement(node);
   }
 }
 
