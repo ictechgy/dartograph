@@ -1034,12 +1034,13 @@ final class _InvalidToolArguments implements Exception {
 /// 없는 키, 선언과 다른 JSON 타입, `minimum`보다 작은 정수, 문자열이 아닌 배열
 /// 항목은 실행 전에 [_InvalidToolArguments]로 거부한다.
 ///
-/// 불리언은 선언한 타입 그대로만 받는다 — JSON `true`·`false`다. 문자열
-/// `'true'`·`'false'`와 null은 거부한다. 불리언은 게이트(`strict`)와 범위
-/// (`workspace`)를 켜는 값이라, 바꿔 읽거나 주지 않은 것으로 보면 호출자가 켰다고
-/// 믿는 게이트가 조용히 꺼진 채 성공한다. 다른 타입에서 값이 null인 키는 주지 않은
-/// 것으로 본다. 값의 의미(빈 문자열, 열거 값, 인자 조합, 경로 경계)는 도구별
-/// 검사가 지금처럼 도구 결과의 인자 오류로 답한다.
+/// 명시한 값은 선언한 타입 그대로만 받는다. 불리언은 JSON `true`·`false`이고
+/// 문자열 `'true'`·`'false'`는 거부한다 — 게이트(`strict`)와 범위(`workspace`)를
+/// 켜는 값이라, 바꿔 읽으면 호출자가 켰다고 믿는 게이트가 조용히 꺼진 채 성공한다.
+/// null은 어느 타입의 값도 아니다: `depth: null`을 주지 않은 것으로 보면 제한을
+/// 걸었다고 믿는 호출이 기본값으로 성공한다. 인자를 쓰지 않으려면 키를 뺀다.
+/// 값의 의미(빈 문자열, 열거 값, 인자 조합, 경로 경계)는 도구별 검사가 지금처럼
+/// 도구 결과의 인자 오류로 답한다.
 Map<String, Object?> _schemaCheckedArguments(
   String name,
   Map<String, Object?> arguments,
@@ -1060,11 +1061,6 @@ Map<String, Object?> _schemaCheckedArguments(
   for (final entry in arguments.entries) {
     final value = entry.value;
     final property = properties[entry.key]! as Map<String, Object?>;
-    if (value == null && property['type'] != 'boolean') {
-      // 키는 남긴다 — null을 따로 거부하는 도구별 검사가 그대로 본다.
-      checked[entry.key] = null;
-      continue;
-    }
     checked[entry.key] = switch (property['type']) {
       'string' when value is String => value,
       'boolean' when value is bool => value,

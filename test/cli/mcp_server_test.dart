@@ -879,15 +879,17 @@ void main() {
         createCacheDirectory: () async => throw StateError('must stay lazy'),
       );
       expect(responses, hasLength(invalid.length));
-      // 모르는 키와 타입·범위가 다른 limit은 inputSchema 위반(-32602)이고,
-      // 마지막 null limit은 도구가 인자 오류로 답한다. 어느 쪽도 실행하지 않는다.
-      for (final response in responses.sublist(0, responses.length - 1)) {
+      // 모르는 키와 타입·범위가 다른 limit은 inputSchema 위반(-32602)이다. 명시한
+      // null도 정수가 아니다. 어느 쪽도 실행하지 않는다.
+      for (final response in responses) {
         final message = invalidParamsOf(response);
         expect(message, startsWith('Invalid arguments:'));
         expect(message, isNot(contains('private-input')));
       }
-      expect((responses.last['result'] as Map)['isError'], isTrue);
-      expect(textOf(responses.last), startsWith('Invalid arguments:'));
+      expect(
+        invalidParamsOf(responses.last),
+        'Invalid arguments: limit must be an integer',
+      );
       expect(diagnostics.toString(), isEmpty);
     },
   );
@@ -1724,7 +1726,7 @@ void main() {
     },
   );
 
-  test('boolean arguments are JSON booleans only', () async {
+  test('arguments match their schema type, and null matches none', () async {
     writeSource(directory.path, 'class Foo {}');
     Object verify(int id, Map<String, Object?> flags) =>
         request(id, 'tools/call', {
@@ -1754,9 +1756,14 @@ void main() {
       explore(6, {'withSource': 'false'}),
       explore(7, {'withSource': null}),
       explore(8, {'workspace': 'true'}),
-      // 선언한 타입의 값과, 불리언이 아닌 자리의 null은 그대로 받는다.
-      verify(9, {'strict': true, 'workspace': false}),
-      explore(10, {'withSource': false, 'depth': null}),
+      // 명시한 null은 어느 타입의 값도 아니다 — 정수·문자열 자리에서도 같다.
+      explore(9, {'depth': null}),
+      explore(10, {'limit': null}),
+      explore(11, {'baseline': null}),
+      verify(12, {'kinds': null}),
+      // 선언한 타입의 값은 그대로 받고, 생략한 인자는 기본값이다.
+      verify(13, {'strict': true, 'workspace': false}),
+      explore(14, {'withSource': false, 'depth': 1}),
     ]);
 
     expect(
@@ -1772,8 +1779,20 @@ void main() {
         'Invalid arguments: workspace must be a boolean',
       ],
     );
-    expect(textOf(responses[8]), startsWith('exitCode: 0\n'));
-    expect((responses[9]['result'] as Map)['isError'], isFalse);
+    expect(
+      [
+        for (final response in responses.skip(8).take(4))
+          invalidParamsOf(response),
+      ],
+      [
+        'Invalid arguments: depth must be an integer',
+        'Invalid arguments: limit must be an integer',
+        'Invalid arguments: baseline must be a string',
+        'Invalid arguments: kinds must be an array of strings',
+      ],
+    );
+    expect(textOf(responses[12]), startsWith('exitCode: 0\n'));
+    expect((responses[13]['result'] as Map)['isError'], isFalse);
   });
 
   test(

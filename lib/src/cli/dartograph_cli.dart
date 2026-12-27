@@ -576,6 +576,7 @@ _LedgerRequest? _extractLedgerDirectory(
 /// 추가하면 여기에도 더한다.
 const _ledgerSwitches = {
   'closed-app',
+  'include-tests',
   'incremental-user-cache',
   'no-verify',
   'report-override-only',
@@ -671,13 +672,23 @@ void _noteParsedRoot(String root) {
 /// 원장 commit을 읽을 패키지 루트다. 정할 수 없으면 null이다.
 ///
 /// 명령의 파서가 정한 루트([parsedRoot])가 먼저다. 파서가 루트에 닿기 전에 끝난
-/// 실행(사용법 오류)은 마지막 위치 인자를 본다 — 옵션의 값은 위치 인자가 아니라서
+/// 실행(사용법 오류)은 위치 인자를 본다 — 옵션의 값은 위치 인자가 아니라서
 /// `dead --format json`의 `json`이나 `--baseline <path>`의 경로를 루트로 삼지
-/// 않는다. 그 자리가 실제 디렉터리가 아니면 commit을 추정하지 않는다. `compare`는
-/// 루트가 둘이라 어느 한쪽의 HEAD를 실행의 commit으로 적지 않는다.
-String? _ledgerPackageRoot(List<String> arguments, String? parsedRoot) {
-  if (arguments.firstOrNull == 'compare') return null;
-  final candidate = parsedRoot ?? _lastPositional(arguments.skip(1).toList());
+/// 않는다. 사용법 오류([exitCode] 64)로 끝난 실행은 위치 인자 수가 그 명령의
+/// 형식과 같을 때만 루트를 안다 — `affected lib`의 `lib`는 루트가 아니라 git ref
+/// 자리이고, `dead a b`는 파서가 마지막으로 본 인자가 루트라는 보장이 없다. 그
+/// 자리가 실제 디렉터리가 아니면 commit을 추정하지 않는다. `compare`는 루트가
+/// 둘이라 어느 한쪽의 HEAD를 실행의 commit으로 적지 않는다.
+String? _ledgerPackageRoot(
+  List<String> arguments,
+  String? parsedRoot,
+  int exitCode,
+) {
+  final command = arguments.firstOrNull;
+  if (command == null || command == 'compare') return null;
+  final positional = _positionalRoot(command, arguments.skip(1));
+  if (exitCode == ExitStatus.usage.code && positional == null) return null;
+  final candidate = parsedRoot ?? positional;
   if (candidate == null || candidate.startsWith('-')) return null;
   try {
     return Directory(candidate).existsSync() ? candidate : null;
@@ -686,14 +697,15 @@ String? _ledgerPackageRoot(List<String> arguments, String? parsedRoot) {
   }
 }
 
-/// 옵션도 옵션의 값도 아닌 마지막 인자다. [_ledgerInputs]와 같은 기준으로
-/// 옵션의 값을 가린다.
-String? _lastPositional(List<String> arguments) {
-  String? last;
+/// [command]의 위치 인자가 그 명령의 형식과 같은 수일 때 마지막 위치 인자
+/// (패키지 루트 자리)다. 옵션의 값은 [_ledgerInputs]와 같은 기준으로 가린다.
+String? _positionalRoot(String command, Iterable<String> rest) {
+  final arguments = rest.toList();
+  final positional = <String>[];
   for (var index = 0; index < arguments.length; index++) {
     final token = arguments[index];
     if (!token.startsWith('-')) {
-      last = token;
+      positional.add(token);
     } else if (token.startsWith('--') &&
         !token.contains('=') &&
         !_ledgerSwitches.contains(token.substring(2)) &&
@@ -702,7 +714,14 @@ String? _lastPositional(List<String> arguments) {
       index++;
     }
   }
-  return last;
+  // 루트 앞에 위치 인자를 하나 더 받는 형식이다: `affected <git-ref> <root>`,
+  // `query <symbol> <root>`(`--batch`는 심볼 자리가 없다).
+  final expected = switch (command) {
+    'affected' => 2,
+    'query' => arguments.contains('--batch') ? 1 : 2,
+    _ => 1,
+  };
+  return positional.length == expected ? positional.last : null;
 }
 
 /// 실행 하나를 원장에 붙인다. 실패해도 분석 결과를 뒤집지 않는다.
@@ -721,7 +740,9 @@ Future<void> _recordRun(
     toolVersion: toolVersion,
     command: command,
     exitCode: exitCode,
-    commit: await _observeCommit(_ledgerPackageRoot(arguments, parsedRoot)),
+    commit: await _observeCommit(
+      _ledgerPackageRoot(arguments, parsedRoot, exitCode),
+    ),
     inputs: _ledgerInputs(arguments.skip(1).toList()),
     failedItems: List<String>.unmodifiable(failedItems),
   );
