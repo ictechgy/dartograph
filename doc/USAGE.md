@@ -480,7 +480,11 @@ finding으로 보고한다. 구조적 일치일 뿐 의미적 동등성은 검�
 `break`는 그 뒤의 대입을 건너뛰는 것으로 본다. case가 없는 `switch`는 건너뛴다.
 `when` guard가 부른 호출·`await`의 효과도 다음 arm에 닿는다. 라벨 붙은 case가 있는 `switch`
 문은 루프처럼 읽는다(`continue 라벨`이 다른 case가 쓴 값을 들고 그 case로 들어간다). `?.` 뒤의
-인자와 `??=`의 우변은 평가되지 않을 수 있는 것으로 본다.
+인자와 `??=`의 우변은 평가되지 않을 수 있는 것으로 본다. `?.`는 뒤따르는 선택자 사슬 전체를
+건너뛴다 — `x?.next()(ch = …)`의 인자와 `!` 뒤 호출의 인자도 평가되지 않을 수 있다.
+`continue 라벨`은 그 case의 패턴과 guard를 거치지 않고 본문으로 들어가므로, 라벨 붙은 case의
+본문은 guard가 대입한 값을 믿지 않고 시작한다. 여러 case가 나눠 쓰는 본문(`case 1 when a:
+case 2 when b:`)도 같다.
 메서드가 필드·최상위 변수에 대입한 값은 호출·`await` 뒤에 믿지 않는다(`ch = a; update();
 ch.invokeMethod(…)` — `update()`가 다시 대입할 수 있다). 그 호출이 루프 본문의 뒤쪽에 있으면
 다음 반복의 앞쪽에도 닿는다. 선언에서 고정된 값, 지역 변수, 채널로 확인된 수신자의 호출은
@@ -565,7 +569,8 @@ import한 프로젝트 파일(상대 경로·`package:<자기 패키지>/`)이 �
 import하지 않은 프로젝트 파일만 내는 이름, 조건부 import는 프로젝트 밖 mixin으로 본다.
 따지는 것은 mixin의 이름이 아니라 적용한 자리다 — 하위 타입이 적용한 mixin은 필드를 선언한
 타입이 같은 이름의 상위 타입·mixin을 이미 두고 있어도 필드 위에 놓인다(`class B extends A
-with ext.External`).
+with ext.External`). 상위 타입도 참조가 프로젝트의 선언으로 풀릴 때만 그 선언으로 센다 —
+`class A extends ext.B`의 `ext.B`는 `A`를 확장하는 로컬 `B`와 다른 타입이다.
 스캔하지 않은 패키지의 하위 타입은 보지 못한다). `static` 필드와 최상위·지역 상수는 가상이 아니다. 순서는 Dart의
 이름 찾기와 같아, 멤버를 물려받기만 한 클래스에서는 같은 파일의 최상위 선언이 먼저 잡힌다.
 컬럼 이름(`method`)은 escape하지 않고 쓴 그대로 낸다.
@@ -706,6 +711,10 @@ dartograph impact --before ../change-before --format json .
 신선도를 주장하지 않고, 실제 Dart·설정 내용을 비교해 수정·삭제·추가 파일을 찾는다.
 이름 변경은 삭제/추가로 유지한다. 파일 전체 선언을 씨앗으로 쓰므로 변경 줄보다 넓다.
 설정 파일 변경은 목록과 미귀속 한계에 남기며 런타임 전파를 발명하지 않는다.
+가리키는 곳만 바뀐 경로(심볼릭 링크, `package_config.json`이 패키지 루트로 쓰는 링크)도
+`seedReason: changed-link-target`으로 목록에 싣는다 — 내용이 바뀐 파일이 없어도 import가
+묶이는 선언이 달라진다. 분석 루트 밖 로컬 의존의 파일이나 링크 대상이 두 시점에서 다르면
+목록에 실을 경로가 없어 `external-inputs-not-compared:` 한계로 알린다.
 
 JSON `mode: before-current`의 `historical`과 `current`는 각 그래프에서 따로 탐색한
 기존 impact 문서다. 서로 다른 revision의 간선을 이어 경로를 만들지 않는다.
