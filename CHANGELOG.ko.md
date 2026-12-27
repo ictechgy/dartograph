@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.18.0 - 2026-12-27
+
 - `dead`·`query`·`impact` 등 그래프 명령이 상속으로 상위 타입 계약을 구현하는 멤버를 보존한다. `class Both extends BaseImpl implements Contract {}`가 `perform()`을 `BaseImpl`에서 받으면 `BaseImpl.perform`이 `Contract.perform`으로 가는 `override` 간선을 갖고 `overrideContract` 루트가 된다. `Contract`를 거친 호출이 모두 그 구현을 실행하는데도 미도달로 보고됐다. 명시적 setter를 거친 쓰기, `for (x in …)`의 루프 대상, 관계 패턴(`case > limit`)의 연산자, 최상위 변수 목록에서 변수마다의 타입 표기, 타입 표기가 아닌 위치의 typedef 사용, tear-off나 dot shorthand로 닿는 생성자도 간선이 된다. 계약이 분석한 소스 밖(Dart SDK 포함)에 선언돼 있어도 같다. `class Child extends Base implements Comparable<Object> {}`에서 `Base.compareTo`가 `overrideContract` 루트다.
 
 - `lib/<package-name>.dart`가 export한 선언은 소비자가 그 선언을 거쳐 닿을 수 있는 같은 패키지의 선언도 공개 API로 보존한다. 상위 타입과 그 공개 멤버, export한 typedef의 대상, 공개 시그니처의 타입을 고정점까지 따른다. `class Public extends Base {}`만 export하면 `Base.helper`가 미도달로 보고됐다. `--closed-app`은 export한 선언과 함께 이 루트도 뺀다. 타입 매개변수의 상한도 시그니처다. export한 `typedef Factory<T extends Model> = T Function();`은 `Model`과 그 공개 멤버를 보존하고, 제네릭 함수 타입의 상한도 같다.

@@ -4,6 +4,8 @@ A Korean version of this changelog is kept in [CHANGELOG.ko.md](CHANGELOG.ko.md)
 
 ## Unreleased
 
+## 0.18.0 - 2026-12-27
+
 - `dead`, `query`, `impact` and the other graph commands retain a member that implements a supertype contract through inheritance. When `class Both extends BaseImpl implements Contract {}` gets `perform()` from `BaseImpl`, `BaseImpl.perform` now has an `override` edge to `Contract.perform` and is an `overrideContract` root; it was reported as unreachable although every call through `Contract` runs it. The graph also gains the edges for a write through an explicit setter, the loop target of `for (x in …)`, the operator of a relational pattern (`case > limit`), the type annotation of each variable in a top-level variable list, a typedef used in any position (not only as a type annotation), and a constructor reached through a tear-off or a dot shorthand. The contract can be declared outside the analyzed sources, including the Dart SDK: with `class Child extends Base implements Comparable<Object> {}`, `Base.compareTo` is an `overrideContract` root.
 
 - A declaration exported from `lib/<package-name>.dart` now also retains, as public API, the same-package declarations a consumer can reach through it: its supertypes and their public members, the target of an exported typedef, and the types in its public signatures (to a fixed point). `Base.helper` was reported as unreachable when only `class Public extends Base {}` was exported. `--closed-app` removes these roots together with the exported declarations. The bound of a type parameter is part of the signature: an exported `typedef Factory<T extends Model> = T Function();` retains `Model` and its public members, and so does a bound on a generic function type.
