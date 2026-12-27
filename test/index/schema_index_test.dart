@@ -776,7 +776,7 @@ class InPartChild extends InPart with Sibling, Logging {}
       });
     });
 
-    test('이름이 같은 두 선언 중 하나에 하위 타입이 있으면 둘 다 확정하지 않는다', () async {
+    test('이름이 같은 두 선언은 선언한 파일로 가른다', () async {
       await write('lib/a.dart', r"""
 import 'package:sqflite/sqflite.dart';
 
@@ -796,7 +796,233 @@ class Dao {
 class Child extends Dao {}
 """);
 
+      // `Child`는 같은 파일의 `Dao`를 잇고 재정의하지 않는다.
+      expect(await channels(), {'Dao.run': 'first', 'Dao.other': 'second'});
+    });
+
+    test('이름이 같은 두 선언 중 재정의된 쪽만 확정하지 않는다', () async {
+      await write('lib/a.dart', r"""
+import 'package:sqflite/sqflite.dart';
+
+class Dao {
+  final table = 'first';
+  Future<void> run(Database db) => db.query(table);
+}
+""");
+      await write('lib/b.dart', r"""
+import 'package:sqflite/sqflite.dart';
+
+class Dao {
+  final table = 'second';
+  Future<void> other(Database db) => db.query(table);
+}
+
+class Child extends Dao {
+  @override
+  final table = 'child';
+}
+""");
+
+      expect(await channels(), {'Dao.run': 'first', 'Dao.other': '~table'});
+    });
+
+    test('풀지 못한 참조는 이름이 같은 선언 모두의 하위 타입일 수 있다', () async {
+      await write('pubspec.yaml', 'name: app\n');
+      await write('lib/a.dart', r"""
+import 'package:sqflite/sqflite.dart';
+
+class Dao {
+  final table = 'first';
+  Future<void> run(Database db) => db.query(table);
+}
+""");
+      await write('lib/b.dart', r"""
+import 'package:sqflite/sqflite.dart';
+
+class Dao {
+  final table = 'second';
+  Future<void> other(Database db) => db.query(table);
+}
+""");
+      // 다른 패키지를 거쳐 온 `Dao`가 어느 선언인지 구문만으로는 모른다.
+      await write('lib/c.dart', r"""
+import 'package:other/other.dart';
+
+class Child extends Dao {
+  @override
+  final table = 'child';
+}
+""");
+
       expect(await channels(), {'Dao.run': '~table', 'Dao.other': '~table'});
+    });
+
+    const sameName = <String, Map<String, String>>{
+      '다른 파일의 같은 이름 선언이 하위 타입을 잇는다': {
+        'lib/one.dart': r"""
+import 'package:ext/ext.dart' as ext;
+import 'package:sqflite/sqflite.dart';
+
+class Mid {}
+
+class A extends Mid {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class B extends A with ext.External {}
+""",
+        'lib/two.dart': r"""
+import 'one.dart' as base;
+
+class Mid extends base.B {}
+""",
+      },
+      '다른 파일의 같은 이름 선언이 프로젝트 밖 타입을 잇는다': {
+        'lib/one.dart': r"""
+import 'package:ext/ext.dart' as ext;
+import 'package:sqflite/sqflite.dart';
+
+class Mid {}
+
+class A extends Mid {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class B extends A with ext.External {}
+""",
+        'lib/two.dart': r"""
+import 'package:ext/base.dart' as base;
+
+class Mid extends base.B {}
+""",
+      },
+      '상위 타입과 이름이 같은 하위 타입이 재정의한다': {
+        'lib/base.dart': r"""
+import 'package:sqflite/sqflite.dart';
+
+class A {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+""",
+        'lib/sub.dart': r"""
+import 'base.dart' as base;
+
+class A extends base.A {
+  @override
+  final table = 'invoices';
+}
+""",
+      },
+      '상위 타입과 이름이 같은 하위 타입이 재수출을 거쳐 재정의한다': {
+        'lib/base.dart': r"""
+import 'package:sqflite/sqflite.dart';
+
+class A {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+""",
+        'lib/barrel.dart': "export 'base.dart';\n",
+        'lib/sub.dart': r"""
+import 'package:app/barrel.dart' as base;
+
+class A extends base.A {
+  @override
+  final table = 'invoices';
+}
+""",
+      },
+      '상위 타입과 이름이 같은 하위 타입이 프로젝트 밖 mixin을 쓴다': {
+        'lib/base.dart': r"""
+import 'package:sqflite/sqflite.dart';
+
+class A {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+""",
+        'lib/sub.dart': r"""
+import 'package:ext/ext.dart' as ext;
+
+import 'base.dart' as base;
+
+class A extends base.A with ext.External {}
+""",
+      },
+      '호스트에 선언한 타입을 part가 잇는다': {
+        'lib/host.dart': r"""
+import 'package:sqflite/sqflite.dart';
+
+part 'piece.dart';
+
+class A {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+""",
+        'lib/piece.dart': r"""
+part of 'host.dart';
+
+class Child extends A {
+  @override
+  final table = 'invoices';
+}
+""",
+        // 이름만 같은 다른 라이브러리의 선언이다.
+        'lib/other.dart': 'class A {}\n',
+      },
+    };
+    for (final MapEntry(key: name, value: files) in sameName.entries) {
+      test('선언은 파일과 이름으로 가린다: $name', () async {
+        await write('pubspec.yaml', 'name: app\n');
+        for (final MapEntry(key: path, value: content) in files.entries) {
+          await write(path, content);
+        }
+        expect(await channels(), {'A.run': '~table'});
+      });
+    }
+
+    test('프로젝트 밖의 같은 이름 타입을 이은 선언은 자기 필드를 그대로 읽는다', () async {
+      await write('pubspec.yaml', 'name: app\n');
+      await write('lib/a.dart', r"""
+import 'package:ext/ext.dart' as ext;
+import 'package:sqflite/sqflite.dart';
+
+class A extends ext.A {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+""");
+
+      expect(await channels(), {'A.run': 'people'});
+    });
+
+    test('하위 타입이 없는 같은 이름 선언은 서로 영향을 주지 않는다', () async {
+      await write('pubspec.yaml', 'name: app\n');
+      await write('lib/base.dart', r"""
+import 'package:sqflite/sqflite.dart';
+
+class A {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+""");
+      // 이름만 같은 다른 선언이다 — `base.dart`의 `A`를 잇지 않는다.
+      await write('lib/other.dart', r"""
+import 'package:sqflite/sqflite.dart';
+
+class Unrelated {}
+
+class A extends Unrelated {
+  final table = 'invoices';
+  Future<void> other(Database db) => db.query(table);
+}
+""");
+
+      expect(await channels(), {'A.run': 'people', 'A.other': 'invoices'});
     });
 
     test('같은 파일의 최상위 상수는 물려받은 getter보다 먼저 잡힌다', () async {

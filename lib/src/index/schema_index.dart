@@ -607,7 +607,11 @@ final class _SchemaFileScanner {
     final imported = _importedPackages(parsed.unit);
     _countObservedPackages(imported);
     collectInto?.collect(parsed.unit, absolutePath);
-    final bindings = _StringBindings(virtualReads, settled);
+    final bindings = _StringBindings(
+      virtualReads,
+      settled,
+      _TypeHierarchy.unitKey(absolutePath),
+    );
     final gated = _GatedVisitor(
       this,
       _Surfaces(imported, context.dependencies),
@@ -733,13 +737,16 @@ String? _packageName(String? uri) {
 /// 인스턴스 필드의 초기값은 [_TypeHierarchy]가 재정의 가능성을 부정할 때만 믿는다.
 /// static 필드와 최상위·지역 상수는 재정의되지 않는다.
 final class _StringBindings {
-  _StringBindings(this._virtualReads, this._settled);
+  _StringBindings(this._virtualReads, this._settled, this._unit);
 
   /// 값을 믿고 읽은 인스턴스 필드를 적는 곳이다.
   final Set<_VirtualField> _virtualReads;
 
   /// 모든 파일을 본 뒤의 계층이다. null이면 첫 패스라 읽은 필드를 적기만 한다.
   final _TypeHierarchy? _settled;
+
+  /// 읽고 있는 파일이다 — 필드를 선언한 타입을 계층에서 찾는 키다.
+  final String _unit;
 
   /// 범위 노드별 선언표다. 값이 null인 이름은 값을 모르는 선언이다.
   final _scopes = Map<AstNode, Map<String, StringLiteral?>>.identity();
@@ -767,7 +774,7 @@ final class _StringBindings {
   }
 
   /// [literal]이 [scope] 타입의 인스턴스 필드 초기값이면 그 필드다.
-  static _VirtualField? _instanceField(
+  _VirtualField? _instanceField(
     AstNode scope,
     StringLiteral literal,
     String name,
@@ -779,7 +786,7 @@ final class _StringBindings {
         declaration.isStatic) {
       return null;
     }
-    return (type: owner, member: name);
+    return (unit: _unit, type: owner, member: name);
   }
 
   static bool _isTypeDeclaration(AstNode node) =>
@@ -906,8 +913,9 @@ final class _DeclaredNames extends RecursiveAstVisitor<void> {
   }
 }
 
-/// 인스턴스 필드 하나 — 선언 타입 이름과 필드 이름이다.
-typedef _VirtualField = ({String type, String member});
+/// 인스턴스 필드 하나 — 선언한 파일([_TypeHierarchy.unitKey]), 선언 타입 이름,
+/// 필드 이름이다. 타입 이름은 라이브러리 안에서만 유일해 파일을 함께 둔다.
+typedef _VirtualField = ({String unit, String type, String member});
 
 /// 하위 타입을 가질 수 있는 타입 선언의 이름이다. extension과 extension type은
 /// 인스턴스 필드를 선언하지 못하고 가상 호출도 없다.
@@ -918,17 +926,24 @@ String? _typeDeclarationName(AstNode node) => switch (node) {
   _ => null,
 };
 
-/// 스캔한 Dart 파일 전체의 타입 선언을 이름으로 묶은 계층이다.
+/// 스캔한 Dart 파일 전체의 타입 선언을 **선언한 라이브러리와 이름**으로 묶은
+/// 계층이다.
 ///
-/// 구문만 보므로 이름이 같은 선언은 한 타입으로 합치고, 하위 타입을 찾을 때는
-/// 상위 타입도 절에 적힌 이름으로 잇는다(import 접두사는 뗀다). 그래서 답은
-/// 한쪽으로만 틀린다 — 재정의가 없는데 있다고 할 수는 있어도, 스캔한 파일 안의
-/// 재정의를 놓치지는 않는다. 스캔 범위 밖(다른 패키지)의 하위 타입은 보지 못한다.
+/// 구문만 보지만 이름만으로 잇지는 않는다. 서로 다른 라이브러리의 같은 이름
+/// 선언(`a.dart`의 `Mid`와 `b.dart`의 `Mid`)은 다른 타입이고, 상위 타입 참조는 그
+/// 파일의 import·export·part를 따라 이 프로젝트의 선언 하나로 푼다([_targets]).
+/// 간선은 두 가지다.
 ///
-/// 이름으로 이은 간선은 넉넉한 쪽으로만 쓴다. 어떤 선언을 "이미 깔린 상위 타입"
-/// 이라고 **제외**할 때는 참조가 이 프로젝트의 선언으로 풀린 간선만 따른다
-/// ([_resolvedSupers]) — `class A extends ext.B`의 `ext.B`는 프로젝트의 `B`가
-/// 아니다.
+/// - 넉넉한 간선: 하위 타입과 그 상위 타입을 **찾을** 때 쓴다. 풀린 참조는 그
+///   선언으로, 풀지 못한 참조(다른 패키지·조건부 import·스캔하지 않은 파일)는
+///   같은 이름의 프로젝트 선언 전부로 잇는다 — 이 프로젝트의 선언일 수도 있다.
+/// - 풀린 간선: 어떤 선언을 "이미 깔린 상위 타입"이라고 **제외**할 때 쓴다.
+///   참조가 프로젝트의 선언 하나로 풀린 것만 따른다 — `class A extends ext.B`의
+///   `ext.B`는 프로젝트의 `B`가 아니다.
+///
+/// 그래서 답은 한쪽으로만 틀린다 — 재정의가 없는데 있다고 할 수는 있어도, 스캔한
+/// 파일 안의 재정의를 놓치지는 않는다. 스캔 범위 밖(다른 패키지)의 하위 타입은
+/// 보지 못한다.
 final class _TypeHierarchy {
   _TypeHierarchy(this._packageRoot, this._packageName);
 
@@ -936,40 +951,29 @@ final class _TypeHierarchy {
   final String _packageRoot;
   final String? _packageName;
 
-  /// 이름별 선언 수다. 둘 이상이면 어느 선언의 하위 타입인지 가릴 수 없다.
-  final _declared = <String, int>{};
-
-  /// 이름별 상위 타입 이름(extends·with·implements·on·별칭 대상)이다.
-  final _supers = <String, Set<String>>{};
-
-  /// 이름별 상위 타입 참조다([_supers]와 같은 절, 적힌 자리와 접두사를 함께 둔다).
-  final _superReferences = <String, List<_TypeReference>>{};
-
-  /// 이름별 `with` 절과 별칭 대상의 참조다 — 프로젝트 밖 타입은 멤버를 볼 수
-  /// 없어, 그 참조가 프로젝트의 선언으로 풀리는지 따로 확인한다.
-  final _opaqueCandidates = <String, List<_TypeReference>>{};
-
-  /// 이름별로 직접 선언한 인스턴스 멤버(필드·getter·메서드) 이름이다.
-  final _members = <String, Set<String>>{};
+  /// 모은 타입 선언 전부다(선언 자리 하나에 하나).
+  final _declarations = <_TypeDeclaration>[];
 
   /// 파일별 이름 해석 정보다(정규화한 절대 경로가 키다).
   final _units = <String, _UnitNames>{};
 
-  Map<String, Set<String>>? _subtypes;
-  Map<String, Set<String>>? _projectSupers;
+  _TypeGraph? _graph;
   Map<String, String>? _libraryOfPart;
   final _verdicts = <_VirtualField, bool>{};
 
+  /// 계층이 파일을 가리키는 키다 — [collect]와 필드를 읽는 쪽이 같은 값을 쓴다.
+  static String unitKey(String path) => p.normalize(p.absolute(path));
+
   /// [path]의 [unit]이 선언한 타입과 import·export·part를 모은다.
   void collect(CompilationUnit unit, String path) {
-    final unitPath = p.normalize(p.absolute(path));
+    final unitPath = unitKey(path);
     final names = _UnitNames(
       isPart: unit.directives.any((directive) => directive is PartOfDirective),
     );
     _units[unitPath] = names;
+    // 선언과 import·export·part가 바뀌면 참조가 풀리는 선언도 바뀐다.
     _libraryOfPart = null;
-    // import·export가 바뀌면 참조가 풀리는 선언도 바뀐다.
-    _projectSupers = null;
+    _graph = null;
     _verdicts.clear();
     for (final directive in unit.directives) {
       switch (directive) {
@@ -1087,110 +1091,147 @@ final class _TypeHierarchy {
     List<NamedType>? mixins,
     AstNode? body,
   }) {
-    _subtypes = null;
-    _projectSupers = null;
-    _verdicts.clear();
     names.declared.add(name);
-    _declared.update(name, (n) => n + 1, ifAbsent: () => 1);
-    final mixedIn = mixins ?? const <NamedType>[];
     _TypeReference reference(NamedType type) => (
       unit: unitPath,
       prefix: type.importPrefix?.name.lexeme,
       name: type.name.lexeme,
     );
-    (_opaqueCandidates[name] ??= []).addAll(mixedIn.map(reference));
-    (_superReferences[name] ??= [])
-      ..addAll(supers.map(reference))
-      ..addAll(mixedIn.map(reference));
-    (_supers[name] ??= {})
-      ..addAll(supers.map((type) => type.name.lexeme))
-      ..addAll(mixedIn.map((type) => type.name.lexeme));
-    if (body != null) {
-      final members = _InstanceMemberNames();
-      body.visitChildren(members);
-      (_members[name] ??= {}).addAll(members.names);
-    }
+    final mixedIn = [...?mixins?.map(reference)];
+    final members = _InstanceMemberNames();
+    body?.visitChildren(members);
+    _declarations.add((
+      unit: unitPath,
+      name: name,
+      supers: [...supers.map(reference), ...mixedIn],
+      mixins: mixedIn,
+      members: members.names,
+    ));
   }
 
   /// [field]를 선언한 타입의 인스턴스가 아닌 객체에서 그 타입의 메서드가 돌 때
   /// [field]가 다른 선언으로 읽힐 수 있는지 본다.
   bool mayBeOverridden(_VirtualField field) =>
-      _verdicts[field] ??= _overridden(field.type, field.member);
+      _verdicts[field] ??= _overridden(field);
 
-  bool _overridden(String type, String member) {
-    final subtypes = _reach(type, _subtypes ??= _reversed())..remove(type);
+  bool _overridden(_VirtualField field) {
+    final graph = _graph ??= _build();
+    final type = (library: _libraryOf(field.unit), name: field.type);
+    final member = field.member;
+    // 한 라이브러리에 같은 이름의 선언이 여럿이면(유효하지 않은 코드) 하위 타입이
+    // 어느 쪽을 잇는지 모른다. 모으지 못한 선언도 계층을 모른다. 하위 타입이
+    // 없다는 판정보다 먼저 본다.
+    if (graph.count[type] != 1) return true;
+    final subtypes = _reach(type, graph.subtypes)..remove(type);
     if (subtypes.isEmpty) return false;
-    // 같은 이름의 선언이 여럿이면 하위 타입이 어느 쪽을 잇는지 모른다.
-    if (_declared[type]! > 1) return true;
-    // [type]이 이미 깔고 있는 프로젝트의 선언이다. 이름만으로 이으면
-    // `class A extends ext.B`와 `class B extends A`가 `A → B → A`로 돌아, 하위
-    // 타입 `B`가 `A`의 상위 타입으로 보인다 — 풀린 참조만 따른다.
-    final below = _reach(type, _resolvedSupers());
+    // [type]이 이미 깔고 있는 프로젝트의 선언이다. 풀린 간선만 따른다 — 이름만으로
+    // 이으면 `class A extends ext.B`와 `class B extends A`가 `A → B → A`로 돌아,
+    // 하위 타입 `B`가 `A`의 상위 타입으로 보인다.
+    final below = _reach(type, graph.resolved);
     for (final subtype in subtypes) {
-      final sites = {subtype, ..._reach(subtype, _supers)}..remove(type);
-      for (final name in sites) {
-        if (_members[name]?.contains(member) ?? false) return true;
+      final sites = {subtype, ..._reach(subtype, graph.supers)}..remove(type);
+      for (final site in sites) {
+        if (graph.members[site]?.contains(member) ?? false) return true;
       }
       // 프로젝트 밖 mixin은 그 이름을 선언할 수 있다. 따질 것은 mixin의 이름이
       // 아니라 **적용한 자리**다. [type]의 상위 타입이 적용한 mixin은 [type]의
       // 필드보다 아래라 제외하지만, 하위 타입 쪽 선언이 적용한 mixin은 [type]이
       // 같은 이름을 이미 깔고 있어도 필드 위에 다시 놓인다 —
       // `class B extends A with ext.External`의 `ext.External`은 `A`가 상속한
-      // 프로젝트의 `External`도, `A`가 먼저 적용한 같은 mixin도 아니다. 이름이
-      // 같은 선언이 여럿이면 어느 쪽이 상위 타입인지 모르므로 제외하지 않는다.
+      // 프로젝트의 `External`도, `A`가 먼저 적용한 같은 mixin도 아니다.
       final pending = [
-        for (final name in sites)
-          if (!below.contains(name) || (_declared[name] ?? 0) > 1) name,
+        for (final site in sites)
+          if (!below.contains(site) || graph.count[site] != 1) site,
       ];
-      final seen = <String>{};
+      final seen = <_TypeKey>{};
       while (pending.isNotEmpty) {
         final site = pending.removeLast();
         if (!seen.add(site)) continue;
-        for (final reference in _opaqueCandidates[site] ?? const []) {
-          // 참조가 프로젝트의 선언으로 풀리는지 확인한다 — 접두사가 있으면
-          // (`with ext.External`) 다른 패키지의 타입일 수 있다.
-          if (!_isProjectType(reference)) return true;
+        for (final reference
+            in graph.mixins[site] ?? const <_TypeReference>[]) {
+          // 참조가 프로젝트의 선언 하나로 풀리는지 확인한다. 풀리지 않거나
+          // (`with ext.External` — 다른 패키지의 타입일 수 있다) 여러 선언에
+          // 걸리면 그 mixin이 무엇을 선언하는지 모른다.
+          final targets = _targets(reference);
+          if (targets.length != 1) return true;
           // 프로젝트의 별칭이면 이 자리에 그 대상이 적용된다. 별칭이 [type]
           // 아래에도 쓰였더라도(`typedef T = ext.External`) 여기서는 위에 놓인다.
-          pending.add(reference.name);
+          pending.add(targets.single);
         }
       }
     }
     return false;
   }
 
-  /// [reference]가 이 프로젝트의 선언으로 풀리는지다.
-  ///
-  /// 같은 라이브러리(호스트와 part)가 선언했거나, 그 라이브러리가 import한
-  /// 프로젝트 파일이 선언·재수출하면 그렇다. 유효한 Dart에서 같은 이름을 두
-  /// import가 내면 모호한 참조라 컴파일되지 않으므로, 프로젝트 쪽이 내는 이름은
-  /// 그 선언이다. 접두사가 있으면 그 접두사의 import만 본다. 풀지 못한 참조
-  /// (다른 패키지·조건부 import·스캔하지 않은 파일)는 프로젝트 밖으로 본다.
-  bool _isProjectType(_TypeReference reference) {
-    final unit = _units[reference.unit];
-    if (unit == null) return false;
+  /// 모은 선언을 라이브러리와 이름으로 묶고 간선을 잇는다.
+  _TypeGraph _build() {
+    final graph = _TypeGraph();
+    final byName = <String, Set<_TypeKey>>{};
+    final keyed = <(_TypeKey, _TypeDeclaration)>[];
+    for (final declaration in _declarations) {
+      final key = (
+        library: _libraryOf(declaration.unit),
+        name: declaration.name,
+      );
+      keyed.add((key, declaration));
+      graph.count.update(key, (n) => n + 1, ifAbsent: () => 1);
+      (byName[declaration.name] ??= {}).add(key);
+      (graph.members[key] ??= {}).addAll(declaration.members);
+      (graph.mixins[key] ??= []).addAll(declaration.mixins);
+    }
+    for (final (key, declaration) in keyed) {
+      final supers = graph.supers[key] ??= {};
+      final resolved = graph.resolved[key] ??= {};
+      for (final reference in declaration.supers) {
+        final targets = _targets(reference);
+        if (targets.length == 1) resolved.add(targets.single);
+        // 풀지 못한 참조는 같은 이름의 프로젝트 선언 어느 것일 수도 있다.
+        final reached = targets.isEmpty
+            ? byName[reference.name] ?? const <_TypeKey>{}
+            : targets;
+        supers.addAll(reached);
+        for (final parent in reached) {
+          (graph.subtypes[parent] ??= {}).add(key);
+        }
+      }
+    }
+    return graph;
+  }
+
+  /// [unitPath] 파일이 속한 라이브러리의 호스트 파일이다. 호스트를 찾지 못한
+  /// part는 자기 자신이 라이브러리다.
+  String _libraryOf(String unitPath) {
+    final unit = _units[unitPath];
+    if (unit == null || !unit.isPart) return unitPath;
     final libraries = _libraryOfPart ??= {
       for (final MapEntry(:key, :value) in _units.entries)
         for (final part in value.parts) part: key,
     };
-    final libraryPath = unit.isPart
-        ? libraries[reference.unit]
-        : reference.unit;
-    final library = libraryPath == null ? null : _units[libraryPath];
+    return libraries[unitPath] ?? unitPath;
+  }
+
+  /// [reference]가 가리키는 이 프로젝트의 선언이다.
+  ///
+  /// 같은 라이브러리(호스트와 part)가 선언했으면 그 선언이다(import보다 먼저다).
+  /// 아니면 그 라이브러리가 import한 프로젝트 파일이 선언·재수출하는 선언이다.
+  /// 유효한 Dart에서 같은 이름을 두 import가 내면 모호한 참조라 컴파일되지
+  /// 않으므로, 프로젝트 쪽이 내는 이름은 그 선언이다. 접두사가 있으면 그 접두사의
+  /// import만 본다. 비어 있으면 풀지 못한 참조(다른 패키지·조건부 import·스캔하지
+  /// 않은 파일)이고, 둘 이상이면 어느 선언인지 모른다.
+  Set<_TypeKey> _targets(_TypeReference reference) {
+    final libraryPath = _libraryOf(reference.unit);
     final prefix = reference.prefix;
-    if (prefix == null) {
-      if (unit.declared.contains(reference.name)) return true;
-      if (libraryPath != null && _declares(libraryPath, reference.name)) {
-        return true;
+    final name = reference.name;
+    if (prefix == null && _declares(libraryPath, name)) {
+      return {(library: libraryPath, name: name)};
+    }
+    final found = <_TypeKey>{};
+    for (final import in _units[libraryPath]?.imports ?? const []) {
+      if (import.prefix == prefix && _passes(import.combinators, name)) {
+        _collectProviders(import.target, name, <String>{}, found);
       }
     }
-    if (library == null) return false;
-    return library.imports.any(
-      (import) =>
-          import.prefix == prefix &&
-          _passes(import.combinators, reference.name) &&
-          _provides(import.target, reference.name, <String>{}),
-    );
+    return found;
   }
 
   /// [libraryPath]의 라이브러리(호스트와 part)가 [name]을 선언하는지다.
@@ -1203,17 +1244,25 @@ final class _TypeHierarchy {
         );
   }
 
-  /// 프로젝트 파일 [target]의 라이브러리가 [name]을 선언하거나 프로젝트 파일에서
-  /// 재수출하는지다.
-  bool _provides(String? target, String name, Set<String> seen) {
-    if (target == null || !seen.add(target)) return false;
-    if (_declares(target, name)) return true;
-    return _units[target]?.exports.any(
-          (export) =>
-              _passes(export.combinators, name) &&
-              _provides(export.target, name, seen),
-        ) ??
-        false;
+  /// 프로젝트 파일 [target]의 라이브러리가 내놓는 [name]의 선언을 [found]에
+  /// 모은다 — 직접 선언했거나 프로젝트 파일에서 재수출한 것이다. 라이브러리가
+  /// 직접 선언한 이름은 재수출한 같은 이름을 가린다.
+  void _collectProviders(
+    String? target,
+    String name,
+    Set<String> seen,
+    Set<_TypeKey> found,
+  ) {
+    if (target == null || !seen.add(target)) return;
+    if (_declares(target, name)) {
+      found.add((library: target, name: name));
+      return;
+    }
+    for (final export in _units[target]?.exports ?? const <_NamespaceLink>[]) {
+      if (_passes(export.combinators, name)) {
+        _collectProviders(export.target, name, seen, found);
+      }
+    }
   }
 
   /// `show`·`hide`를 지나 [name]이 보이는지다.
@@ -1229,40 +1278,54 @@ final class _TypeHierarchy {
     return true;
   }
 
-  /// 참조가 이 프로젝트의 선언으로 풀리는 상위 타입만 이은 것이다. 프로젝트 밖
-  /// 타입(`extends ext.B`)과 풀지 못한 참조는 잇지 않는다 — 같은 이름의 프로젝트
-  /// 선언과 다른 타입이다.
-  Map<String, Set<String>> _resolvedSupers() => _projectSupers ??= {
-    for (final MapEntry(:key, :value) in _superReferences.entries)
-      key: {
-        for (final reference in value)
-          if (_isProjectType(reference)) reference.name,
-      },
-  };
-
-  Map<String, Set<String>> _reversed() {
-    final reversed = <String, Set<String>>{};
-    for (final MapEntry(:key, :value) in _supers.entries) {
-      for (final parent in value) {
-        (reversed[parent] ??= {}).add(key);
-      }
-    }
-    return reversed;
-  }
-
-  /// [start]에서 [edges]를 따라 닿는 이름들이다. [start]는 순환일 때만 든다.
-  static Set<String> _reach(String start, Map<String, Set<String>> edges) {
-    final seen = <String>{};
+  /// [start]에서 [edges]를 따라 닿는 선언들이다. [start]는 순환일 때만 든다.
+  static Set<_TypeKey> _reach(
+    _TypeKey start,
+    Map<_TypeKey, Set<_TypeKey>> edges,
+  ) {
+    final seen = <_TypeKey>{};
     final pending = [...?edges[start]];
     while (pending.isNotEmpty) {
-      final name = pending.removeLast();
-      if (seen.add(name)) pending.addAll(edges[name] ?? const {});
+      final key = pending.removeLast();
+      if (seen.add(key)) pending.addAll(edges[key] ?? const {});
     }
     return seen;
   }
 }
 
-/// `with` 절이나 별칭 대상에 쓰인 타입 참조다.
+/// 타입 선언 하나의 신원이다 — 선언한 라이브러리(호스트 파일의 정규화한 절대
+/// 경로)와 이름이다. 이름은 라이브러리 안에서만 유일하다.
+typedef _TypeKey = ({String library, String name});
+
+/// 선언 자리 하나다. [supers]는 extends·with·implements·on·별칭 대상의 참조
+/// 전부고, [mixins]는 그 가운데 `with` 절과 별칭 대상이다 — 프로젝트 밖 타입은
+/// 멤버를 볼 수 없어, 그 참조가 프로젝트의 선언으로 풀리는지 따로 확인한다.
+/// [members]는 직접 선언한 인스턴스 멤버(필드·getter·메서드) 이름이다.
+typedef _TypeDeclaration = ({
+  String unit,
+  String name,
+  List<_TypeReference> supers,
+  List<_TypeReference> mixins,
+  Set<String> members,
+});
+
+/// [_TypeHierarchy]가 모은 선언을 [_TypeKey]로 묶어 이은 그래프다.
+final class _TypeGraph {
+  /// 키별 선언 수다.
+  final count = <_TypeKey, int>{};
+
+  /// 넉넉한 상위 타입 간선과 그 역방향이다.
+  final supers = <_TypeKey, Set<_TypeKey>>{};
+  final subtypes = <_TypeKey, Set<_TypeKey>>{};
+
+  /// 참조가 프로젝트의 선언 하나로 풀린 상위 타입 간선이다.
+  final resolved = <_TypeKey, Set<_TypeKey>>{};
+
+  final members = <_TypeKey, Set<String>>{};
+  final mixins = <_TypeKey, List<_TypeReference>>{};
+}
+
+/// 상위 타입 절이나 별칭 대상에 쓰인 타입 참조다.
 typedef _TypeReference = ({String unit, String? prefix, String name});
 
 /// import·export 지시문 하나다. [target]은 이 프로젝트의 파일이고, 다른 패키지나
