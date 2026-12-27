@@ -464,6 +464,35 @@ bool _constructs(InstanceCreationExpression node, Set<String> names) {
       names.contains(type.name);
 }
 
+/// [node]가 extension type의 생성자 호출인지다. extension type은 표현 객체에
+/// 씌운 정적 타입일 뿐이라 생성자를 불러도 새 객체가 생기지 않는다 —
+/// `View(d)`의 값은 `d` 그 객체다.
+bool _wrapsRepresentation(InstanceCreationExpression node) =>
+    node.constructorName.element?.enclosingElement is ExtensionTypeElement;
+
+/// extension type 생성식을 벗겨 그 값과 같은 객체를 주는 식을 돌려준다.
+///
+/// 기본 생성자(`extension type View(Dio wrapped)`의 `View(d)`)는 인자를 그대로
+/// 표현 객체로 삼는다. 다른 생성자(`View.named(…)`, factory, 리다이렉트)는 본문이
+/// 무엇을 표현 객체로 삼는지 모르므로 그 생성식에서 멈춘다 — 돌려준 식은 변수도
+/// 새 객체도 아니어서 어느 객체인지 모르는 쪽으로 판정된다.
+Expression _seenThrough(Expression expression) {
+  var node = expression.unParenthesized;
+  while (node is InstanceCreationExpression) {
+    final constructor = node.constructorName.element?.baseElement;
+    final type = constructor?.enclosingElement;
+    if (type is! ExtensionTypeElement) break;
+    final arguments = node.argumentList.arguments;
+    if (type.primaryConstructor != constructor ||
+        arguments.length != 1 ||
+        arguments.single is NamedArgument) {
+      break;
+    }
+    node = arguments.single.argumentExpression.unParenthesized;
+  }
+  return node;
+}
+
 /// [type]의 인터페이스다. 타입 매개변수는 상한을 따라간다(`T extends Dio`).
 InterfaceElement? _interfaceOf(DartType? type) {
   final element = _boundOf(type)?.element;
@@ -653,7 +682,8 @@ final class _Prepass extends RecursiveAstVisitor<void> {
   /// dio x가 드는 설정 객체의 내용을, `options.baseUrl =`(BaseOptions 변수)은 그
   /// 변수의 객체를 쓴다.
   void _markOwner(AssignmentExpression node, Expression target) {
-    final dio = _optionsHolder(target.unParenthesized);
+    // `Settings(d.options)..baseUrl = …`의 수신 객체는 `d.options` 그 객체다.
+    final dio = _optionsHolder(_seenThrough(target));
     if (dio == null) {
       _writeOptions(node, target);
     } else {
@@ -662,6 +692,10 @@ final class _Prepass extends RecursiveAstVisitor<void> {
   }
 
   /// [node]가 방금 만든 객체 [target]의 cascade 절이면 그 생성식이다.
+  ///
+  /// extension type 생성식은 만든 객체가 아니다(`View(d)..options = next`는 `d`의
+  /// 설정을 바꾼다) — 호출자가 [_seenThrough]로 벗긴 식의 변수를 거친 쓰기로
+  /// 적는다.
   InstanceCreationExpression? _cascadeCreation(
     AstNode node,
     Expression target,
@@ -670,7 +704,8 @@ final class _Prepass extends RecursiveAstVisitor<void> {
     final created = target.unParenthesized;
     return cascade is CascadeExpression &&
             identical(cascade.target, target) &&
-            created is InstanceCreationExpression
+            created is InstanceCreationExpression &&
+            !_wrapsRepresentation(created)
         ? created
         : null;
   }
@@ -679,7 +714,7 @@ final class _Prepass extends RecursiveAstVisitor<void> {
   void _writeOptions(AssignmentExpression node, Expression target) {
     final created = _cascadeCreation(node, target);
     if (created == null) {
-      scan.markConfigWrite(referencedVariable(target));
+      scan.markConfigWrite(referencedVariable(_seenThrough(target)));
     } else if (!_createsNewOptions(created)) {
       // `BaseOptions()..baseUrl = …`는 방금 만든 객체의 초기 설정이다. factory는
       // 이미 있는 객체를 돌려줄 수 있다.
@@ -691,7 +726,7 @@ final class _Prepass extends RecursiveAstVisitor<void> {
   void _writeContent(AssignmentExpression node, Expression dio) {
     final created = _cascadeCreation(node, dio);
     if (created == null) {
-      final variable = referencedVariable(dio);
+      final variable = referencedVariable(_seenThrough(dio));
       scan.markConfigWrite(variable);
       if (variable != null) scan.dioContentWritten.add(variable);
       return;
@@ -720,7 +755,7 @@ final class _Prepass extends RecursiveAstVisitor<void> {
       if (!_createsNewDio(created)) scan.dioGlobalUnknown = true;
       return;
     }
-    final variable = referencedVariable(dio);
+    final variable = referencedVariable(_seenThrough(dio));
     scan.markConfigWrite(variable);
     if (variable == null) return;
     _attach(
@@ -745,8 +780,11 @@ final class _Prepass extends RecursiveAstVisitor<void> {
   _OptionsSource _optionsSource(Expression? value) {
     // 인자가 없으면 dio가 새 `BaseOptions()`를 만든다.
     if (value == null) return const _OptionsSource.fresh();
-    var node = value.unParenthesized;
-    if (node is CascadeExpression) node = node.target.unParenthesized;
+    // `Settings(opts)`와 `Settings(opts)..baseUrl = …`의 값은 `opts` 그 객체다.
+    var node = _seenThrough(value);
+    while (node is CascadeExpression) {
+      node = _seenThrough(node.target);
+    }
     if (node is NullLiteral) return const _OptionsSource.fresh();
     if (node is InstanceCreationExpression) {
       return _createsNewOptions(node)
@@ -791,24 +829,28 @@ final class _Prepass extends RecursiveAstVisitor<void> {
   }
 
   /// [created]가 새 `BaseOptions` 객체를 만드는지다. package:dio의 생성자거나
-  /// 하위 타입의 생성(비 factory) 생성자다.
+  /// 하위 클래스의 생성(비 factory) 생성자다. extension type의 생성자는 생성
+  /// 생성자여도 객체를 만들지 않는다.
   bool _createsNewOptions(InstanceCreationExpression created) {
     if (_constructs(created, const {'BaseOptions'})) return true;
     final constructor = created.constructorName.element;
     return constructor != null &&
         !constructor.isFactory &&
+        !_wrapsRepresentation(created) &&
         hasPackageSupertype(constructor.enclosingElement, 'dio', const {
           'BaseOptions',
         });
   }
 
   /// [created]가 새 dio 객체를 만드는지다. package:dio의 생성자(`Dio`는
-  /// factory지만 늘 새 객체를 만든다)거나 하위 타입의 생성(비 factory) 생성자다.
+  /// factory지만 늘 새 객체를 만든다)거나 하위 클래스의 생성(비 factory)
+  /// 생성자다. extension type의 생성자는 생성 생성자여도 객체를 만들지 않는다.
   bool _createsNewDio(InstanceCreationExpression created) {
     if (_constructs(created, _dioConstructors)) return true;
     final constructor = created.constructorName.element;
     return constructor != null &&
         !constructor.isFactory &&
+        !_wrapsRepresentation(created) &&
         hasPackageSupertype(constructor.enclosingElement, 'dio', const {'Dio'});
   }
 
@@ -954,9 +996,13 @@ final class _Prepass extends RecursiveAstVisitor<void> {
     final type = node.constructorName.element?.enclosingElement;
     final service = passesBase && type != null ? _retrofitService(type) : null;
     if (service != null) scan.retrofitOverridden.add(service);
-    if (hasPackageSupertype(type, 'dio', const {'Dio'})) {
+    // `View(d)`의 인자는 설정 객체가 아니라 dio 자신이다.
+    if (hasPackageSupertype(type, 'dio', const {'Dio'}) &&
+        !_wrapsRepresentation(node)) {
       final options = _positional(node.argumentList, 0);
-      final shared = options == null ? null : referencedVariable(options);
+      final shared = options == null
+          ? null
+          : referencedVariable(_seenThrough(options));
       if (shared != null) {
         scan.optionsUses.update(shared, (n) => n + 1, ifAbsent: () => 1);
       }
@@ -1264,8 +1310,10 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
 
   /// dio 수신 객체의 base·동사·신원이다. 증명하지 못하면 미상이다.
   _DioReceiver _dioReceiver(MethodInvocation node) {
-    final target = node.realTarget?.unParenthesized;
-    if (target == null) return const _DioReceiver();
+    final receiver = node.realTarget;
+    if (receiver == null) return const _DioReceiver();
+    // `View(d).request(…)`의 수신 객체는 `d` 그 객체다.
+    final target = _seenThrough(receiver);
     final variable = referencedVariable(target);
     final baseRef = variable == null
         ? null
@@ -1334,7 +1382,7 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
 
   /// 생성식(또는 그 cascade) [creation]의 값인 dio가 드는 설정이다.
   _OptionsValue _createdOptions(Expression creation) {
-    final node = creation.unParenthesized;
+    final node = _seenThrough(creation);
     if (node is CascadeExpression) {
       return _applyCascades(_createdOptions(node.target), node.cascadeSections);
     }
@@ -1386,7 +1434,7 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
   /// `BaseOptions(…)` 인자를 읽는다. 없으면 dio 기본값(`''`, GET)이다.
   _OptionsValue _baseOptions(Expression? argument) {
     if (argument == null) return const _OptionsValue(null, 'GET');
-    var node = argument.unParenthesized;
+    var node = _seenThrough(argument);
     // `Dio(d.options)`의 설정은 d를 거친 쓰기로도 바뀐다 — 초기식으로 읽지 않는다.
     if (_optionsHolder(node) != null) return _OptionsValue.unknown;
     final variable = referencedVariable(node);
