@@ -451,7 +451,10 @@ Limitations:
   directory the enumeration skips (`package:dep/.dart_tool/…`). Where a path
   leads is part of the key too: the links that were followed, duplicate links
   that were skipped, and the directory a `package_config.json` package root
-  reaches through a link.
+  or library directory reaches through a link — the analyzed package's own
+  `packageUri` included. Incremental runs match a changed file and its
+  importers by the real file, so an import through a second link to the same
+  directory is resolved again too.
 - Symbolic links inside the project are followed like the analyzer does, but a
   directory reached through links is read only once. When several link paths
   resolve to the same directory, only the first in name order is analyzed; a

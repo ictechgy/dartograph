@@ -485,6 +485,13 @@ finding으로 보고한다. 구조적 일치일 뿐 의미적 동등성은 검�
 `continue 라벨`은 그 case의 패턴과 guard를 거치지 않고 본문으로 들어가므로, 라벨 붙은 case의
 본문은 guard가 대입한 값을 믿지 않고 시작한다. 여러 case가 나눠 쓰는 본문(`case 1 when a:
 case 2 when b:`)도 같다.
+`case` 본문은 저마다 스코프가 있다 — 한 case에서 선언한 상수·변수(`case 1: const name =
+'inner';`)는 다른 case와 `switch` 뒤에서 보이지 않고, `continue 라벨`로 건너간 case에서도
+`name`은 바깥 선언이다. case 사이로 넘어가는 것은 `switch` 밖에서 선언한 변수의 쓰기뿐이다.
+`if`·루프의 본문 전체인 선언문(`if (flag) const name = 'inner';`)도 그 문장만의 스코프다.
+null-aware 키를 쓴 map 항목(`{?key: value}`)은 키가 null이면 값 식을 계산하지 않으므로 그
+안의 대입은 실행되지 않았을 수 있는 것으로 본다(`{key: ?value}`와 list·set의 `?식`은 늘
+계산한다).
 메서드가 필드·최상위 변수에 대입한 값은 호출·`await` 뒤에 믿지 않는다(`ch = a; update();
 ch.invokeMethod(…)` — `update()`가 다시 대입할 수 있다). 그 호출이 루프 본문의 뒤쪽에 있으면
 다음 반복의 앞쪽에도 닿는다. 선언에서 고정된 값, 지역 변수, 채널로 확인된 수신자의 호출은
@@ -561,8 +568,13 @@ SQL 텍스트의 같은 문장 CTE 이름, `EXTRACT(YEAR FROM d)` 같은 함수 
 메서드가 그 이름을 가리거나, 다른 클래스의 필드·다른 함수의 지역 상수뿐이면 동적이다.
 인스턴스 필드는 스캔한 소스의 하위 타입이 그 이름을 바꿀 수 없을 때만 값이다 — `class B
 extends A`가 `table`을 재정의하면 물려받은 `A.run`의 `table`은 `B.table`이라 동적이다
-(하위 타입은 파일을 넘어 이름으로 찾고 mixin·클래스 별칭·typedef를 거친다. 프로젝트 밖
-mixin을 섞은 하위 타입, 이름이 같은 선언이 둘인 타입도 동적이다. mixin은 참조가 프로젝트의
+(하위 타입은 파일을 넘어 찾고 mixin·클래스 별칭·typedef를 거친다. 타입 선언은 이름만이
+아니라 선언한 라이브러리로 가린다 — `class A extends base.A`의 두 `A`는 다른 타입이고,
+이름만 같은 무관한 두 선언은 서로의 필드를 동적으로 만들지 않는다. 상위 타입 참조는 그
+파일의 import·export·part를 따라 선언 하나로 풀고, 풀지 못한 참조(다른 패키지, 조건부
+import)는 그 이름의 프로젝트 선언 어느 것의 하위 타입일 수도 있다고 본다. 프로젝트 밖
+mixin을 섞은 하위 타입, 한 라이브러리에 같은 이름의 선언이 둘인 타입도 동적이다. mixin은
+참조가 프로젝트의
 선언으로 풀릴 때만 그 선언으로 본다 — 같은 라이브러리가 선언했거나, 같은 import 접두사 아래
 import한 프로젝트 파일(상대 경로·`package:<자기 패키지>/`)이 선언·재수출하는 경우다.
 `with ext.External`, `typedef Renamed = ext.External` 뒤의 `with Renamed`, 다른 패키지나
@@ -711,9 +723,12 @@ dartograph impact --before ../change-before --format json .
 신선도를 주장하지 않고, 실제 Dart·설정 내용을 비교해 수정·삭제·추가 파일을 찾는다.
 이름 변경은 삭제/추가로 유지한다. 파일 전체 선언을 씨앗으로 쓰므로 변경 줄보다 넓다.
 설정 파일 변경은 목록과 미귀속 한계에 남기며 런타임 전파를 발명하지 않는다.
-가리키는 곳만 바뀐 경로(심볼릭 링크, `package_config.json`이 패키지 루트로 쓰는 링크)도
-`seedReason: changed-link-target`으로 목록에 싣는다 — 내용이 바뀐 파일이 없어도 import가
-묶이는 선언이 달라진다. 분석 루트 밖 로컬 의존의 파일이나 링크 대상이 두 시점에서 다르면
+가리키는 곳만 바뀐 경로(심볼릭 링크, `package_config.json`이 패키지 루트나 라이브러리
+디렉터리로 쓰는 링크)도 `seedReason: changed-link-target`으로 목록에 싣는다 — 내용이 바뀐
+파일이 없어도 import가 묶이는 선언이 달라진다. 분석하는 패키지 자신의 `packageUri`가 거치는
+링크(`lib/src/.generated`)와 `.dart_tool/` 안의 패키지 루트 링크(`dep: {path:
+.dart_tool/dep}`)도 같다 — 비교에서 빼는 것은 생성된 설정 파일의 바이트뿐이다.
+분석 루트 밖 로컬 의존의 파일이나 링크 대상이 두 시점에서 다르면
 목록에 실을 경로가 없어 `external-inputs-not-compared:` 한계로 알린다.
 
 JSON `mode: before-current`의 `historical`과 `current`는 각 그래프에서 따로 탐색한

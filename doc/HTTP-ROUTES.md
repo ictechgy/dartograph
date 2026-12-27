@@ -89,6 +89,12 @@ Dart SDK `Uri` 동작(3.13.3 실행 확인): `Uri.parse`는 점 세그먼트를 
   쓰기이며, 프로젝트 하위 타입 생성식의 cascade는 누구의 것인지 모르는 쓰기다. 앞 절에서
   `options`를 새 객체로 바꿔도 그렇다 — 하위 타입은 `options` getter를 재정의할 수 있다
   (`BaseOptions get options => shared`).
+  extension type의 생성자는 객체를 만들지 않는다 — `extension type View(Dio wrapped)
+  implements Dio`의 `View(d)`는 `d` 그 객체고 `Settings(opts)`는 `opts`다. 기본 생성자로
+  감싼 식을 거친 쓰기(`View(d)..options = next`, `Settings(opts)..baseUrl = …`)는 감싼
+  변수를 거친 쓰기로 세고, `View(d).request(…)`는 `d`의 설정으로 읽는다. 변수에 담은
+  wrapper(`final v = View(d)`)는 별칭이고, 이름 붙은 생성자·factory로 만든 wrapper는 무엇을
+  감싸는지 모르므로 그 쓰기는 누구의 것인지 모르는 쓰기다.
   cascade 절인 호출은 그 호출보다 앞선 절만 반영한 설정으로 읽는다 —
   `Dio(old)..request('/early')..options = next..request('/orders')`의 첫 호출은 `old`, 둘째는
   `next`다. 복합 대입(`??=`, `+=`)이나 출처를 모르는 options 값처럼 읽지 못하는 절 뒤의
