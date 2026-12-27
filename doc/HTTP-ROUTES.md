@@ -79,8 +79,14 @@ Dart SDK `Uri` 동작(3.13.3 실행 확인): `Uri.parse`는 점 세그먼트를 
   버린다(base 앵커). 매개변수, 별칭(`final other = dio`, `final o = dio.options`), 주입받은
   필드처럼 새 생성식이 아닌 값이 담긴 변수를 거친 쓰기가 누구의 것인지 모르는 쓰기다.
   루프가 선언한 변수(`for (final d in clients)`)처럼 값을 보지 못한 변수와 `dynamic` 수신
-  객체를 거친 쓰기도 같다 — 새 생성식만 담긴 변수의 쓰기만 그 변수에 머문다. 두
+  객체를 거친 쓰기도 같다 — 새 생성식만 담긴 변수의 쓰기만 그 변수에 머문다. `dynamic`
+  수신 객체의 `options = …` 교체, 수신 객체를 거쳐 다른 값을 대입한 필드(`box.client =
+  dio`), 하위 타입·mixin이 getter로 재정의한 필드(`Dio get x => shared`)를 거친 쓰기도
+  누구의 것인지 모르는 쓰기다. 두
   dio가 같은 `BaseOptions` 변수를 받으면 어느 쪽의 설정 쓰기든 그 options를 버린다.
+  cascade는 `Dio()`·`Dio(BaseOptions(…))`의 직접 절일 때만 새 객체의 초기 설정이다 —
+  `Dio(opts)..options.baseUrl = …`는 `opts`를 쓴 것이고, cascade 안 콜백의 쓰기는 그대로
+  쓰기이며, 프로젝트 하위 타입 생성식의 cascade는 누구의 것인지 모르는 쓰기다.
   query·fragment가 있는 base URL은 뒤에 붙는 경로를 삼키므로 dynamic이다(값으로 시작하는
   경로 `'$p/items'`도 같다). 테스트를
   제외한 출력에서는 테스트 파일의 쓰기를 보지 않는다. 미상 base 뒤 경로가 `/`로 시작하면 base, 상대면 dynamic과

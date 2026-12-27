@@ -180,7 +180,9 @@ pub이 넣는데 분석하지 않는 것은 이름을 대거나 세고 조용히
 값은 남기지 않고 플래그 이름만 기록한다(`--env=`·`--dart-define=`은 KEY만). 값을
 받지 않는 스위치는 `true`로 기록한다. 파일은 append-only다 — 기존 줄을 다시 쓰거나
 지우지 않는다. `HEAD`는 명령이 분석한 패키지 루트에서 읽는다 — 루트를 옵션 앞에 써도
-(`dead ROOT --format json --record L`) 같다. 한 줄은 1 MiB까지다. 문제 식별자가 그보다
+(`dead ROOT --format json --record L`) 같다. 사용법 오류(종료 64)로 끝난 실행은 위치 인자
+수가 그 명령의 형식과 같을 때만 루트를 안다(`affected lib`의 `lib`는 git ref 자리라 `HEAD`를
+적지 않는다). 한 줄은 1 MiB까지다. 문제 식별자가 그보다
 많으면 앞부분만 싣고 뺀 수를 `failedItemsOmitted`에 적으며 stderr에 한 줄로 알린다
 (`history` text는 `failed-omitted=N`). 식별자를 모두 빼도 넘는 항목은 쓰지 않는다.
 
@@ -472,9 +474,17 @@ finding으로 보고한다. 구조적 일치일 뿐 의미적 동등성은 검�
 (`C(String name) : ch = MethodChannel(name)`의 `name`은 최상위 상수가 아니다). `try` 뒤에는
 본문과 모든 catch 절이 같은 값을 남길 때만 값을 믿고, `switch` 식의 arm·collection `if`·
 `&&`·`||`·`??`의 오른쪽은 실행되지 않을 수 있는 경로로, `for`의 갱신식은 본문 뒤로 본다.
+`finally`의 대입은 `try`가 쓴 값을 덮고, `catch`는 `try`가 대입한 어느 값이든 볼 수 있다.
+`when` guard의 대입은 다음 arm을 볼 때 이미 실행된 것으로, `continue`는 본문 나머지를 건너뛴
+값으로 `for`의 갱신식·`do`의 조건에 닿는 것으로, 라벨 붙은 블록이나 `switch` arm 중간의
+`break`는 그 뒤의 대입을 건너뛰는 것으로 본다. case가 없는 `switch`는 건너뛴다.
 메서드가 필드·최상위 변수에 대입한 값은 호출·`await` 뒤에 믿지 않는다(`ch = a; update();
-ch.invokeMethod(…)` — `update()`가 다시 대입할 수 있다). 선언에서 고정된 값, 지역 변수,
-채널로 확인된 수신자의 호출은 그대로다.
+ch.invokeMethod(…)` — `update()`가 다시 대입할 수 있다). 그 호출이 루프 본문의 뒤쪽에 있으면
+다음 반복의 앞쪽에도 닿는다. 선언에서 고정된 값, 지역 변수, 채널로 확인된 수신자의 호출은
+그대로다. `this..ch = …`는 `this.ch = …`와 같은 필드 쓰기이고, 다른 수신 객체를 거친
+쓰기(`other.ch = …`)는 같은 객체일 수 있어 그 이름의 필드 값을 믿지 않는다. 감싸는 클래스가
+직접 선언한 getter·메서드 이름은 최상위 상수를 가린다(`String get name`이 있는 클래스의
+`MethodChannel(name)`은 그 getter다). 물려받은 멤버는 Dart의 이름 찾기대로 가리지 않는다.
 구문 스캔이라 다른 파일에서 그 필드를 쓰거나 하위 타입이 재정의하는 경우는 보지 못한다.
 `bridges --events`는 같은 opt-in 형태로 EventChannel `receiveBroadcastStream`
 호출만 bridge-facts v2(`transport: event-channel`, `kind: stream-listen`)로 낸다.
@@ -541,8 +551,12 @@ SQL 텍스트의 같은 문장 CTE 이름, `EXTRACT(YEAR FROM d)` 같은 함수 
 인스턴스 필드는 스캔한 소스의 하위 타입이 그 이름을 바꿀 수 없을 때만 값이다 — `class B
 extends A`가 `table`을 재정의하면 물려받은 `A.run`의 `table`은 `B.table`이라 동적이다
 (하위 타입은 파일을 넘어 이름으로 찾고 mixin·클래스 별칭·typedef를 거친다. 프로젝트 밖
-mixin을 섞은 하위 타입, 이름이 같은 선언이 둘인 타입도 동적이다. 스캔하지 않은 패키지의
-하위 타입은 보지 못한다). `static` 필드와 최상위·지역 상수는 가상이 아니다. 순서는 Dart의
+mixin을 섞은 하위 타입, 이름이 같은 선언이 둘인 타입도 동적이다. mixin은 참조가 프로젝트의
+선언으로 풀릴 때만 그 선언으로 본다 — 같은 라이브러리가 선언했거나, 같은 import 접두사 아래
+import한 프로젝트 파일(상대 경로·`package:<자기 패키지>/`)이 선언·재수출하는 경우다.
+`with ext.External`, `typedef Renamed = ext.External` 뒤의 `with Renamed`, 다른 패키지나
+import하지 않은 프로젝트 파일만 내는 이름, 조건부 import는 프로젝트 밖 mixin으로 본다.
+스캔하지 않은 패키지의 하위 타입은 보지 못한다). `static` 필드와 최상위·지역 상수는 가상이 아니다. 순서는 Dart의
 이름 찾기와 같아, 멤버를 물려받기만 한 클래스에서는 같은 파일의 최상위 선언이 먼저 잡힌다.
 컬럼 이름(`method`)은 escape하지 않고 쓴 그대로 낸다.
 비리터럴 SQL·테이블

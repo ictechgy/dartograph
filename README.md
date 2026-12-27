@@ -443,7 +443,9 @@ Limitations:
   `cache-external-imports:` limitation counts those files. The same holds for
   a `file:` library outside the package root that a dependency re-exports.
   The `build/` directory of a package nested in a source directory (next to
-  `example/pubspec.yaml`) is build output too.
+  `example/pubspec.yaml`) is build output too. A file is covered when the key
+  enumerated it, whatever its path looks like: `lib/.dart_tool/` and
+  `tool/lib/build/.generated/` are outside the key.
 - Symbolic links inside the project are followed like the analyzer does, but a
   directory reached through links is read only once. When several link paths
   resolve to the same directory, only the first in name order is analyzed; a
