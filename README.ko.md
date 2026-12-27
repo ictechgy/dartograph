@@ -41,12 +41,12 @@ dartograph는 그 공백을 메운다: **상업적 사용을 포함해 영구 �
 
 ## 설치
 
-이 checkout의 대상은 **0.17.0**이다. 같은 버전의 패키지는 [pub.dev](https://pub.dev/packages/dartograph)에서 확인한다. 리다이렉트 factory의 순환 결과 변화와 라이브러리 순환 게이트 `cycles --strict --level file`은 [변경 이력](CHANGELOG.ko.md)을 참고한다.
+이 checkout의 대상은 **0.18.0**이다. 같은 버전의 패키지는 [pub.dev](https://pub.dev/packages/dartograph)에서 확인한다. 리다이렉트 factory의 순환 결과 변화와 라이브러리 순환 게이트 `cycles --strict --level file`은 [변경 이력](CHANGELOG.ko.md)을 참고한다.
 
 dartograph는 순수 Dart CLI라 Flutter SDK를 필요로 하지 않는다. Dart SDK 3.11 이상에서 동작한다.
 
 ```bash
-dart pub global activate dartograph 0.17.0
+dart pub global activate dartograph 0.18.0
 # 또는 Dart 3.11+에서는 AOT 컴파일 설치:
 dart install dartograph
 dartograph --version
@@ -125,9 +125,9 @@ dartograph mcp
 - `--incremental <dir>`은 캐시된 분석 사실을 재사용해 CI 수준의 재실행 속도를 내고(`--incremental-user-cache`는 그 사실을 프로젝트 밖 사용자 캐시에 둔다 — 신뢰하지 않는 저장소에는 이쪽을 쓴다), `--workspace`는 pub workspace 집계를 옵트인한다(루트 pubspec의 `workspace:` 멤버를 함께 분석하고 `deps`는 패키지별 pubspec으로 감사한다. 멤버 자신의 `workspace:`가 선언한 중첩 멤버는 집계하지 않고 `workspace-members-not-indexed:`로 이름을 대거나 센다). `--record <dir>`/`history`는 실행 입력·버전·결과를 append-only 원장에 남긴다.
 - 재사용 합성 액션([`action.yml`](action.yml))이 GitHub Actions용 CLI 래퍼다 — 게시 릴리스 또는 체크아웃한 소스 경로를 설치해 패키지를 분석하고 리포트 파일 하나를 쓴다(아래 예). [`.github/workflows/impact-precheck.yml`](.github/workflows/impact-precheck.yml)은 액션 대신 CLI를 직접 실행하는 더 큰 예시로, PR 댓글·SARIF 업로드·기본 브랜치 push의 `--fail-on high` 게이트를 담는다. 액션과 CLI 릴리스를 함께 고정한다. (릴리스 태그의) 커밋 SHA는 액션 자체를, `version`은 액션이 설치할 dartograph 릴리스를 고정한다. `version`이 비면 실행할 때마다 pub.dev의 최신 릴리스를 설치하고 notice를 남긴다.
   ```yaml
-  - uses: ictechgy/dartograph@<commit-sha> # v0.17.0
+  - uses: ictechgy/dartograph@<commit-sha> # v0.18.0
     with:
-      version: 0.17.0
+      version: 0.18.0
       command: dead
       args: --format sarif
       output-file: dead.sarif
