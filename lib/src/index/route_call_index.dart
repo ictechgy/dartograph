@@ -713,8 +713,10 @@ final class _Prepass extends RecursiveAstVisitor<void> {
   void _replaceOptions(AssignmentExpression node, Expression dio) {
     final created = _cascadeCreation(node, dio);
     if (created != null) {
-      // 방금 만든 dio면 그 dio만 바뀐다. 뒤 절의 쓰기는 [_cascadeSource]가 새로
-      // 붙인 객체에 적용한다. factory는 이미 있는 dio를 돌려줄 수 있다.
+      // 방금 만든 dio면 그 dio만 바뀐다. 뒤 절의 쓰기는 [_cascadeSource]가 그때
+      // 붙어 있는 객체에 적용한다(하위 타입이면 출처를 모른다). 하위 타입이
+      // 재정의한 setter의 본문은 그 자리의 쓰기로 따로 센다. factory는 이미 있는
+      // dio를 돌려줄 수 있다.
       if (!_createsNewDio(created)) scan.dioGlobalUnknown = true;
       return;
     }
@@ -763,12 +765,16 @@ final class _Prepass extends RecursiveAstVisitor<void> {
   _OptionsSource _cascadeSource(CascadeExpression cascade, [AstNode? before]) {
     final created = cascade.target.unParenthesized;
     // 프로젝트 하위 타입의 생성자는 설정을 누구와 나눠 쓰는지 모른다
-    // (`AppDio() : super(shared)`).
-    var source =
-        created is InstanceCreationExpression &&
-            _constructs(created, _dioConstructors)
-        ? _optionsSource(_positional(created.argumentList, 0))
-        : const _OptionsSource.opaque();
+    // (`AppDio() : super(shared)`). `options`의 getter·setter도 재정의할 수 있어
+    // (`BaseOptions get options => shared`), 앞 절이 `options`를 바꿔도 뒤 절의
+    // `..options.baseUrl = …`가 그 새 객체를 쓴다는 보장이 없다 — 끝까지 출처를
+    // 모른다. 대입한 객체를 그대로 돌려주는 것은 package:dio의 생성자가 만든
+    // dio뿐이다.
+    if (created is! InstanceCreationExpression ||
+        !_constructs(created, _dioConstructors)) {
+      return const _OptionsSource.opaque();
+    }
+    var source = _optionsSource(_positional(created.argumentList, 0));
     for (final section in cascade.cascadeSections) {
       if (identical(section, before)) break;
       if (section is! AssignmentExpression) continue;
@@ -1266,7 +1272,14 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
         : graphElementId(variable, scan.root);
     final creation = _dioCreation(target, variable);
     if (creation == null) return _DioReceiver(baseRef: baseRef);
-    final config = _dioConfig(creation);
+    // `Dio(old)..request('/early')..options = next..request('/orders')`의 호출은
+    // 수신 객체가 cascade 대상(`Dio(old)`)이다 — 호출보다 앞선 절이 바꾼 설정을
+    // 함께 읽는다.
+    final before = node.isCascaded
+        ? _sectionsBefore(node)
+        : const <Expression>[];
+    if (before == null) return _DioReceiver(baseRef: baseRef);
+    final config = _dioConfig(creation, before);
     return _DioReceiver(
       base: config.base,
       method: config.method,
@@ -1286,24 +1299,31 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
     return scan.resolver.initializerOf(target, variable)?.unParenthesized;
   }
 
+  /// cascade 절 안의 호출 [node]보다 앞서 실행되는 그 cascade의 절이다. 절을
+  /// 찾지 못하면 null이다.
+  List<Expression>? _sectionsBefore(MethodInvocation node) {
+    // `..request('/a').then(…)`처럼 호출이 절의 앞부분이면 절은 그 조상이다.
+    AstNode section = node;
+    for (var parent = node.parent; parent != null; parent = parent.parent) {
+      if (parent is CascadeExpression) {
+        final index = parent.cascadeSections.indexWhere(
+          (candidate) => identical(candidate, section),
+        );
+        return index < 0 ? null : parent.cascadeSections.sublist(0, index);
+      }
+      section = parent;
+    }
+    return null;
+  }
+
   /// `Dio(BaseOptions(baseUrl:, method:))`와 `Dio()..options.baseUrl = …`를
-  /// 읽는다.
-  ({DioBase? base, String? method}) _dioConfig(Expression creation) {
-    var core = creation;
-    final cascade = creation is CascadeExpression ? creation : null;
-    if (cascade != null) core = cascade.target.unParenthesized;
-    // 프로젝트의 하위 타입 생성자는 인자를 그대로 넘긴다는 보장이 없다 —
-    // package:dio가 선언한 생성자만 읽는다.
-    if (core is! InstanceCreationExpression ||
-        !_constructs(core, _dioConstructors)) {
-      return (base: null, method: null);
-    }
-    var options = _baseOptions(_positional(core.argumentList, 0));
+  /// 읽는다. [before]는 그 뒤에 순서대로 실행된 cascade 절이다.
+  ({DioBase? base, String? method}) _dioConfig(
+    Expression creation,
+    List<Expression> before,
+  ) {
+    final options = _applyCascades(_createdOptions(creation), before);
     if (options == _OptionsValue.unknown) return (base: null, method: null);
-    for (final section in cascade?.cascadeSections ?? const <Expression>[]) {
-      options = _applyCascade(options, section);
-      if (options == _OptionsValue.unknown) return (base: null, method: null);
-    }
     return (
       base: options.baseUrl == null
           ? null
@@ -1312,16 +1332,50 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
     );
   }
 
+  /// 생성식(또는 그 cascade) [creation]의 값인 dio가 드는 설정이다.
+  _OptionsValue _createdOptions(Expression creation) {
+    final node = creation.unParenthesized;
+    if (node is CascadeExpression) {
+      return _applyCascades(_createdOptions(node.target), node.cascadeSections);
+    }
+    // 프로젝트의 하위 타입 생성자는 인자를 그대로 넘긴다는 보장이 없다 —
+    // package:dio가 선언한 생성자만 읽는다.
+    if (node is! InstanceCreationExpression ||
+        !_constructs(node, _dioConstructors)) {
+      return _OptionsValue.unknown;
+    }
+    return _baseOptions(_positional(node.argumentList, 0));
+  }
+
+  _OptionsValue _applyCascades(
+    _OptionsValue options,
+    List<Expression> sections,
+  ) {
+    var current = options;
+    for (final section in sections) {
+      if (current == _OptionsValue.unknown) break;
+      current = _applyCascade(current, section);
+    }
+    return current;
+  }
+
   _OptionsValue _applyCascade(_OptionsValue options, Expression section) {
     if (section is! AssignmentExpression) return options;
     final left = section.leftHandSide;
     if (left is! PropertyAccess) return options;
     final name = left.propertyName.name;
     final target = left.target;
+    // 이 dio의 설정만 본다 — `..transformer.options = …`는 다른 객체다.
     final onOptions =
-        target is PropertyAccess && target.propertyName.name == 'options';
-    if (name == 'options') return _baseOptions(section.rightHandSide);
-    if (!onOptions || (name != 'baseUrl' && name != 'method')) return options;
+        target is PropertyAccess &&
+        target.isCascaded &&
+        target.propertyName.name == 'options';
+    final replaces = name == 'options' && left.isCascaded;
+    final writes = onOptions && (name == 'baseUrl' || name == 'method');
+    if (!replaces && !writes) return options;
+    // 복합 대입(`??=`, `+=`)은 예전 값에 달려 있다.
+    if (section.operator.lexeme != '=') return _OptionsValue.unknown;
+    if (replaces) return _baseOptions(section.rightHandSide);
     final literal = scan.resolver.resolve(section.rightHandSide).literal;
     if (literal == null) return _OptionsValue.unknown;
     return name == 'baseUrl'

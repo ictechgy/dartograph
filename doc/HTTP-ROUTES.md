@@ -86,7 +86,13 @@ Dart SDK `Uri` 동작(3.13.3 실행 확인): `Uri.parse`는 점 세그먼트를 
   dio가 같은 `BaseOptions` 변수를 받으면 어느 쪽의 설정 쓰기든 그 options를 버린다.
   cascade는 `Dio()`·`Dio(BaseOptions(…))`의 직접 절일 때만 새 객체의 초기 설정이다 —
   `Dio(opts)..options.baseUrl = …`는 `opts`를 쓴 것이고, cascade 안 콜백의 쓰기는 그대로
-  쓰기이며, 프로젝트 하위 타입 생성식의 cascade는 누구의 것인지 모르는 쓰기다.
+  쓰기이며, 프로젝트 하위 타입 생성식의 cascade는 누구의 것인지 모르는 쓰기다. 앞 절에서
+  `options`를 새 객체로 바꿔도 그렇다 — 하위 타입은 `options` getter를 재정의할 수 있다
+  (`BaseOptions get options => shared`).
+  cascade 절인 호출은 그 호출보다 앞선 절만 반영한 설정으로 읽는다 —
+  `Dio(old)..request('/early')..options = next..request('/orders')`의 첫 호출은 `old`, 둘째는
+  `next`다. 복합 대입(`??=`, `+=`)이나 출처를 모르는 options 값처럼 읽지 못하는 절 뒤의
+  호출은 미상이다.
   dio가 어느 클라이언트인지와 어느 `BaseOptions` 객체를 드는지는 따로 따진다 — 새로 만든
   dio도 남이 드는 설정 객체를 들 수 있다. `Dio(d.options)`, `e.options = opts`,
   `e.options = d.options`, 쓰기 전에 설정을 붙이는 cascade(`Dio()..options = opts

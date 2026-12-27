@@ -228,6 +228,34 @@ void change() {
   d.options.method = 'POST';
 }
 ''',
+      'a project subclass whose options getter returns the shared variable': '''
+class AppDio extends DioForNative {
+  AppDio() : super(opts);
+
+  @override
+  BaseOptions get options => opts;
+}
+
+void change() {
+  AppDio()
+    ..options = BaseOptions()
+    ..options.baseUrl = 'https://new.example.test/v2'
+    ..options.method = 'POST';
+}
+''',
+      'a project subclass whose getter ignores the options it was given': '''
+class AppDio extends DioForNative {
+  @override
+  BaseOptions get options => d.options;
+}
+
+void change() {
+  AppDio()
+    ..options = BaseOptions(baseUrl: 'https://other.example.test')
+    ..options.baseUrl = 'https://new.example.test/v2'
+    ..options.method = 'POST';
+}
+''',
     };
     for (final MapEntry(key: name, value: change) in unknown.entries) {
       test('$name changes the first dio', () async {
