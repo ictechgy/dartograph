@@ -422,6 +422,182 @@ class OutsideChild extends base.Outside with ExternalMixin {}
       });
     });
 
+    test('별칭이나 접두사로 쓴 프로젝트 밖 mixin도 재정의할 수 있다', () async {
+      await write('pubspec.yaml', 'name: app\n');
+      await write('lib/base.dart', r"""
+import 'package:sqflite/sqflite.dart';
+
+class ByAlias {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class ByPrefix {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class ByChain {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class ByOtherFile {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class ByBarrel {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class Direct {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+""");
+      // 이름이 같은 프로젝트 선언이다. 아래 파일들은 이 파일을 import하지 않는다.
+      await write('lib/local.dart', 'class External {}\n');
+      await write('lib/alias.dart', r"""
+import 'package:ext/ext.dart' as ext;
+
+import 'base.dart';
+
+typedef Renamed = ext.External;
+typedef Again = Renamed;
+
+class A extends ByAlias with Renamed {}
+
+class C extends ByChain with Again {}
+""");
+      await write('lib/prefix.dart', r"""
+import 'package:ext/ext.dart' as ext;
+
+import 'base.dart';
+
+// 같은 파일에 같은 이름의 선언이 있어도 접두사는 다른 패키지를 가리킨다.
+class External {}
+
+class B extends ByPrefix with ext.External {}
+""");
+      await write('lib/other_file.dart', r"""
+import 'package:ext/ext.dart';
+
+import 'base.dart';
+
+class D extends ByOtherFile with External {}
+""");
+      await write('lib/barrel.dart', "export 'package:ext/ext.dart';\n");
+      await write('lib/through_barrel.dart', r"""
+import 'barrel.dart';
+import 'base.dart';
+
+class E extends ByBarrel with External {}
+""");
+      await write('lib/direct.dart', r"""
+import 'package:ext/ext.dart';
+
+import 'base.dart';
+
+class F extends Direct with Unknown {}
+""");
+
+      expect(await channels(), {
+        'ByAlias.run': '~table',
+        'ByPrefix.run': '~table',
+        'ByChain.run': '~table',
+        'ByOtherFile.run': '~table',
+        'ByBarrel.run': '~table',
+        'Direct.run': '~table',
+      });
+    });
+
+    test('프로젝트의 선언으로 풀리는 mixin은 그 멤버만 본다', () async {
+      await write('pubspec.yaml', 'name: app\n');
+      await write('lib/base.dart', r"""
+import 'package:sqflite/sqflite.dart';
+
+class SameFile {
+  final table = 'same_file';
+  Future<void> run(Database db) => db.query(table);
+}
+
+mixin Local {}
+
+class SameFileChild extends SameFile with Local {}
+
+class Imported {
+  final table = 'imported';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class Prefixed {
+  final table = 'prefixed';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class Exported {
+  final table = 'exported';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class InPart {
+  final table = 'in_part';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class Hidden {
+  final table = 'hidden';
+  Future<void> run(Database db) => db.query(table);
+}
+""");
+      await write('lib/mixins.dart', r"""
+mixin Logging {
+  void log() {}
+}
+""");
+      await write('lib/barrel.dart', "export 'src/deep.dart' show Deep;\n");
+      await write('lib/src/deep.dart', 'mixin Deep {}\nmixin Kept {}\n');
+      await write('lib/children.dart', r"""
+import 'package:app/mixins.dart';
+import 'package:flutter/widgets.dart';
+
+import 'barrel.dart';
+import 'base.dart';
+import 'mixins.dart' as m;
+
+part 'children_part.dart';
+
+mixin Sibling {}
+
+typedef Renamed = m.Logging;
+
+class ImportedChild extends Imported with Logging {}
+
+class PrefixedChild extends Prefixed with m.Logging, Renamed {}
+
+class ExportedChild extends Exported with Deep {}
+
+// barrel이 `show Deep`으로 가린 이름은 어디서 오는지 모른다.
+class HiddenChild extends Hidden with Kept {}
+""");
+      await write('lib/children_part.dart', r"""
+part of 'children.dart';
+
+class InPartChild extends InPart with Sibling, Logging {}
+""");
+
+      expect(await channels(), {
+        'SameFile.run': 'same_file',
+        'Imported.run': 'imported',
+        'Prefixed.run': 'prefixed',
+        'Exported.run': 'exported',
+        'InPart.run': 'in_part',
+        'Hidden.run': '~table',
+      });
+    });
+
     test('이름이 같은 두 선언 중 하나에 하위 타입이 있으면 둘 다 확정하지 않는다', () async {
       await write('lib/a.dart', r"""
 import 'package:sqflite/sqflite.dart';

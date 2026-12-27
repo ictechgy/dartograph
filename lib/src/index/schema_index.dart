@@ -72,7 +72,7 @@ Future<SchemaIndexResult> indexSchema(
   final linkEscapes = <String>{};
   final linkedDirectories = LinkedDirectoryVisits();
   final dartScanners = <_SchemaFileScanner>[];
-  final hierarchy = _TypeHierarchy();
+  final hierarchy = _TypeHierarchy(root.path, context.packageName);
   final files = indexProjectFiles(
     root,
     boundary: root.path,
@@ -321,10 +321,14 @@ final class _SchemaCounts {
 
 /// 파일 밖에서 한 번 읽는 프로젝트 설정 — pubspec 의존성과 drift 명명 규칙이다.
 final class _ProjectContext {
-  _ProjectContext(this.dependencies, this.driftNamingReason);
+  _ProjectContext(this.dependencies, this.driftNamingReason, this.packageName);
 
   /// pubspec이 선언한 의존성 이름 — 구별되는 API 이름의 프로젝트 수준 게이트다.
   final Set<String> dependencies;
+
+  /// pubspec의 `name`이다 — `package:<name>/…` import가 이 프로젝트의 `lib/`
+  /// 파일인지 가리는 데 쓴다. 읽지 못하면 null이다.
+  final String? packageName;
 
   /// drift의 기본 snake_case 파생을 믿을 수 없는 이유다. null이면 믿는다.
   final String? driftNamingReason;
@@ -332,6 +336,7 @@ final class _ProjectContext {
   static _ProjectContext read(String root) => _ProjectContext(
     _pubspecDependencies(p.join(root, 'pubspec.yaml')),
     _driftNamingReason(p.join(root, 'build.yaml')),
+    _pubspecName(p.join(root, 'pubspec.yaml')),
   );
 }
 
@@ -353,6 +358,21 @@ Set<String> _pubspecDependencies(String path) {
   } on FileSystemException {
     // UTF-8 디코드·읽기 실패도 같다. graph 색인처럼 분석을 멈추지 않는다.
     return const {};
+  }
+}
+
+/// pubspec의 패키지 이름이다. 읽지 못하면 null이다(의존성 읽기와 같은 수습).
+String? _pubspecName(String path) {
+  final file = File(path);
+  if (!file.existsSync()) return null;
+  try {
+    final document = loadYaml(readConfigurationSync(file));
+    final name = document is YamlMap ? document['name'] : null;
+    return name is String && name.isNotEmpty ? name : null;
+  } on FormatException {
+    return null;
+  } on FileSystemException {
+    return null;
   }
 }
 
@@ -586,7 +606,7 @@ final class _SchemaFileScanner {
     if (parsed.errors.isNotEmpty) counts.parseErrorFiles++;
     final imported = _importedPackages(parsed.unit);
     _countObservedPackages(imported);
-    collectInto?.collect(parsed.unit);
+    collectInto?.collect(parsed.unit, absolutePath);
     final bindings = _StringBindings(virtualReads, settled);
     final gated = _GatedVisitor(
       this,
@@ -905,26 +925,66 @@ String? _typeDeclarationName(AstNode node) => switch (node) {
 /// 재정의가 없는데 있다고 할 수는 있어도, 스캔한 파일 안의 재정의를 놓치지는
 /// 않는다. 스캔 범위 밖(다른 패키지)의 하위 타입은 보지 못한다.
 final class _TypeHierarchy {
+  _TypeHierarchy(this._packageRoot, this._packageName);
+
+  /// `package:<이름>/…`을 `lib/` 파일로 풀 때 쓰는 패키지 루트와 이름이다.
+  final String _packageRoot;
+  final String? _packageName;
+
   /// 이름별 선언 수다. 둘 이상이면 어느 선언의 하위 타입인지 가릴 수 없다.
   final _declared = <String, int>{};
 
   /// 이름별 상위 타입 이름(extends·with·implements·on·별칭 대상)이다.
   final _supers = <String, Set<String>>{};
 
-  /// 이름별 `with` 절 이름이다 — 프로젝트 밖 mixin은 멤버를 볼 수 없다.
-  final _mixins = <String, Set<String>>{};
+  /// 이름별 `with` 절과 별칭 대상의 참조다 — 프로젝트 밖 타입은 멤버를 볼 수
+  /// 없어, 그 참조가 프로젝트의 선언으로 풀리는지 따로 확인한다.
+  final _opaqueCandidates = <String, List<_TypeReference>>{};
 
   /// 이름별로 직접 선언한 인스턴스 멤버(필드·getter·메서드) 이름이다.
   final _members = <String, Set<String>>{};
 
+  /// 파일별 이름 해석 정보다(정규화한 절대 경로가 키다).
+  final _units = <String, _UnitNames>{};
+
   Map<String, Set<String>>? _subtypes;
+  Map<String, String>? _libraryOfPart;
   final _verdicts = <_VirtualField, bool>{};
 
-  void collect(CompilationUnit unit) {
+  /// [path]의 [unit]이 선언한 타입과 import·export·part를 모은다.
+  void collect(CompilationUnit unit, String path) {
+    final unitPath = p.normalize(p.absolute(path));
+    final names = _UnitNames(
+      isPart: unit.directives.any((directive) => directive is PartOfDirective),
+    );
+    _units[unitPath] = names;
+    _libraryOfPart = null;
+    for (final directive in unit.directives) {
+      switch (directive) {
+        case ImportDirective():
+          names.imports.add((
+            target: _projectFile(unitPath, directive),
+            prefix: directive.prefix?.name,
+            combinators: directive.combinators,
+          ));
+        case ExportDirective():
+          names.exports.add((
+            target: _projectFile(unitPath, directive),
+            prefix: null,
+            combinators: directive.combinators,
+          ));
+        case PartDirective():
+          final part = _projectFile(unitPath, directive);
+          if (part != null) names.parts.add(part);
+        default:
+      }
+    }
     for (final declaration in unit.declarations) {
       switch (declaration) {
         case ClassDeclaration():
           _add(
+            names,
+            unitPath,
             declaration.namePart.typeName.lexeme,
             supers: [
               ?declaration.extendsClause?.superclass,
@@ -935,6 +995,8 @@ final class _TypeHierarchy {
           );
         case MixinDeclaration():
           _add(
+            names,
+            unitPath,
             declaration.name.lexeme,
             supers: [
               ...?declaration.onClause?.superclassConstraints,
@@ -944,6 +1006,8 @@ final class _TypeHierarchy {
           );
         case EnumDeclaration():
           _add(
+            names,
+            unitPath,
             declaration.namePart.typeName.lexeme,
             supers: [...?declaration.implementsClause?.interfaces],
             mixins: declaration.withClause?.mixinTypes,
@@ -951,6 +1015,8 @@ final class _TypeHierarchy {
           );
         case ClassTypeAlias():
           _add(
+            names,
+            unitPath,
             declaration.name.lexeme,
             supers: [
               declaration.superclass,
@@ -960,13 +1026,50 @@ final class _TypeHierarchy {
           );
         case GenericTypeAlias(:final NamedType type):
           // `typedef Alias = A;` — 별칭을 거친 상속도 같은 타입으로 닿는다.
-          _add(declaration.name.lexeme, supers: [type]);
+          // 대상이 프로젝트 밖 타입이면(`typedef Renamed = ext.External;`) 별칭을
+          // mixin으로 쓴 자리도 프로젝트 밖 mixin을 쓴 것이다.
+          _add(
+            names,
+            unitPath,
+            declaration.name.lexeme,
+            supers: const [],
+            mixins: [type],
+          );
+        case GenericTypeAlias():
+          // 함수·레코드 타입의 별칭은 mixin이 될 수 없다. 이름만 선언으로 적는다.
+          names.declared.add(declaration.name.lexeme);
         default:
       }
     }
   }
 
+  /// [directive]의 URI가 가리키는 이 프로젝트의 파일이다. 다른 패키지·`dart:`·
+  /// 조건부 import처럼 대상을 정하지 못하면 null이다.
+  String? _projectFile(String unitPath, UriBasedDirective directive) {
+    if (directive is NamespaceDirective &&
+        directive.configurations.isNotEmpty) {
+      return null;
+    }
+    final value = directive.uri.stringValue;
+    final uri = value == null ? null : Uri.tryParse(value);
+    if (uri == null || uri.path.isEmpty) return null;
+    if (uri.scheme.isEmpty) {
+      return p.normalize(
+        p.joinAll([p.dirname(unitPath), ...uri.path.split('/')]),
+      );
+    }
+    final segments = uri.pathSegments;
+    if (uri.scheme != 'package' ||
+        segments.length < 2 ||
+        segments.first != _packageName) {
+      return null;
+    }
+    return p.normalize(p.joinAll([_packageRoot, 'lib', ...segments.skip(1)]));
+  }
+
   void _add(
+    _UnitNames names,
+    String unitPath,
     String name, {
     required List<NamedType> supers,
     List<NamedType>? mixins,
@@ -974,14 +1077,20 @@ final class _TypeHierarchy {
   }) {
     _subtypes = null;
     _verdicts.clear();
+    names.declared.add(name);
     _declared.update(name, (n) => n + 1, ifAbsent: () => 1);
-    final mixedIn = {
-      for (final type in mixins ?? const <NamedType>[]) type.name.lexeme,
-    };
-    (_mixins[name] ??= {}).addAll(mixedIn);
+    final mixedIn = mixins ?? const <NamedType>[];
+    (_opaqueCandidates[name] ??= []).addAll([
+      for (final type in mixedIn)
+        (
+          unit: unitPath,
+          prefix: type.importPrefix?.name.lexeme,
+          name: type.name.lexeme,
+        ),
+    ]);
     (_supers[name] ??= {})
       ..addAll(supers.map((type) => type.name.lexeme))
-      ..addAll(mixedIn);
+      ..addAll(mixedIn.map((type) => type.name.lexeme));
     if (body != null) {
       final members = _InstanceMemberNames();
       body.visitChildren(members);
@@ -1005,14 +1114,87 @@ final class _TypeHierarchy {
         if (name == type) continue;
         if (_members[name]?.contains(member) ?? false) return true;
         // 프로젝트 밖 mixin은 그 이름을 선언할 수 있다. [type]이 이미 깔고 있는
-        // mixin은 [type]의 필드보다 아래라 제외한다.
-        final unseen = _mixins[name]?.any(
-          (mixin) => !_declared.containsKey(mixin) && !below.contains(mixin),
+        // mixin은 [type]의 필드보다 아래라 제외한다. 같은 이름의 선언이 프로젝트에
+        // 있어도 참조가 그 선언으로 풀리는지 확인한다 — `with ext.External`은
+        // 다른 패키지의 타입일 수 있다.
+        final unseen = _opaqueCandidates[name]?.any(
+          (reference) =>
+              !below.contains(reference.name) && !_isProjectType(reference),
         );
         if (unseen ?? false) return true;
       }
     }
     return false;
+  }
+
+  /// [reference]가 이 프로젝트의 선언으로 풀리는지다.
+  ///
+  /// 같은 라이브러리(호스트와 part)가 선언했거나, 그 라이브러리가 import한
+  /// 프로젝트 파일이 선언·재수출하면 그렇다. 유효한 Dart에서 같은 이름을 두
+  /// import가 내면 모호한 참조라 컴파일되지 않으므로, 프로젝트 쪽이 내는 이름은
+  /// 그 선언이다. 접두사가 있으면 그 접두사의 import만 본다. 풀지 못한 참조
+  /// (다른 패키지·조건부 import·스캔하지 않은 파일)는 프로젝트 밖으로 본다.
+  bool _isProjectType(_TypeReference reference) {
+    final unit = _units[reference.unit];
+    if (unit == null) return false;
+    final libraries = _libraryOfPart ??= {
+      for (final MapEntry(:key, :value) in _units.entries)
+        for (final part in value.parts) part: key,
+    };
+    final libraryPath = unit.isPart
+        ? libraries[reference.unit]
+        : reference.unit;
+    final library = libraryPath == null ? null : _units[libraryPath];
+    final prefix = reference.prefix;
+    if (prefix == null) {
+      if (unit.declared.contains(reference.name)) return true;
+      if (libraryPath != null && _declares(libraryPath, reference.name)) {
+        return true;
+      }
+    }
+    if (library == null) return false;
+    return library.imports.any(
+      (import) =>
+          import.prefix == prefix &&
+          _passes(import.combinators, reference.name) &&
+          _provides(import.target, reference.name, <String>{}),
+    );
+  }
+
+  /// [libraryPath]의 라이브러리(호스트와 part)가 [name]을 선언하는지다.
+  bool _declares(String libraryPath, String name) {
+    final library = _units[libraryPath];
+    if (library == null) return false;
+    return library.declared.contains(name) ||
+        library.parts.any(
+          (part) => _units[part]?.declared.contains(name) ?? false,
+        );
+  }
+
+  /// 프로젝트 파일 [target]의 라이브러리가 [name]을 선언하거나 프로젝트 파일에서
+  /// 재수출하는지다.
+  bool _provides(String? target, String name, Set<String> seen) {
+    if (target == null || !seen.add(target)) return false;
+    if (_declares(target, name)) return true;
+    return _units[target]?.exports.any(
+          (export) =>
+              _passes(export.combinators, name) &&
+              _provides(export.target, name, seen),
+        ) ??
+        false;
+  }
+
+  /// `show`·`hide`를 지나 [name]이 보이는지다.
+  static bool _passes(List<Combinator> combinators, String name) {
+    for (final combinator in combinators) {
+      switch (combinator) {
+        case ShowCombinator(:final shownNames):
+          if (!shownNames.any((shown) => shown.name == name)) return false;
+        case HideCombinator(:final hiddenNames):
+          if (hiddenNames.any((hidden) => hidden.name == name)) return false;
+      }
+    }
+    return true;
   }
 
   Map<String, Set<String>> _reversed() {
@@ -1035,6 +1217,34 @@ final class _TypeHierarchy {
     }
     return seen;
   }
+}
+
+/// `with` 절이나 별칭 대상에 쓰인 타입 참조다.
+typedef _TypeReference = ({String unit, String? prefix, String name});
+
+/// import·export 지시문 하나다. [target]은 이 프로젝트의 파일이고, 다른 패키지나
+/// 정하지 못한 대상은 null이다.
+typedef _NamespaceLink = ({
+  String? target,
+  String? prefix,
+  List<Combinator> combinators,
+});
+
+/// 파일 하나의 이름 해석 정보다.
+final class _UnitNames {
+  _UnitNames({required this.isPart});
+
+  /// `part of` 파일인지다 — import는 호스트 라이브러리의 것을 쓴다.
+  final bool isPart;
+
+  /// 이 파일이 선언한 타입·별칭 이름이다.
+  final declared = <String>{};
+
+  final imports = <_NamespaceLink>[];
+  final exports = <_NamespaceLink>[];
+
+  /// 이 파일의 part 파일 경로다.
+  final parts = <String>[];
 }
 
 /// 타입 선언이 직접 선언하는 인스턴스 멤버 이름이다. setter는 getter를 바꾸지
