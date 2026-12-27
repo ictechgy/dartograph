@@ -952,6 +952,9 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   void visitFunctionExpressionInvocation(FunctionExpressionInvocation node) {
     super.visitFunctionExpressionInvocation(node);
     _forgetFieldWritesAcrossCall();
+    // `x?.next()(ch = …)`의 인자도 x가 null이면 평가되지 않는다 — `?.`는 뒤따르는
+    // 선택자 사슬 전체를 건너뛴다.
+    if (_shortCircuits(node.function)) _forgetAssignedIn([node.argumentList]);
   }
 
   @override
@@ -1085,12 +1088,33 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
     // guard는 arm이 맞는지 정하기 전에 실행된다 — 거짓이면 그 대입이 다음 arm에
     // 닿는다. guard에서 다시 대입되는 이름은 모든 arm 앞에서 미상이다. guard가
     // 부른 코드(`case _ when replace():`)가 다시 쓴 필드도 같다.
-    _forgetEffectsOf([
+    final guards = <AstNode>[
       for (final member in node.members)
         if (member is SwitchPatternCase) ?member.guardedPattern.whenClause,
-    ]);
+    ];
+    _forgetEffectsOf(guards);
     void visitMembers() => _visitAlternatives([
-      for (final member in node.members) () => member.accept(this),
+      for (final (index, member) in node.members.indexed)
+        () {
+          switch (member) {
+            case SwitchPatternCase():
+              member.guardedPattern.accept(this);
+            case SwitchCase():
+              member.expression.accept(this);
+            default:
+          }
+          // 여기가 본문의 시작이다. 이 case의 guard가 참이어서 오는 길 말고도
+          // 들어오는 길이 있으면 그 길들의 상태를 여기서 합친다 — guard 앞이
+          // 아니다. `continue 라벨`은 패턴도 guard도 거치지 않고 본문으로 뛰고,
+          // 본문을 나눠 쓰는 앞 case(`case 1 when a: case 2 when b: 본문`)는 자기
+          // guard만 거친다. 두 길 모두 이 case의 guard가 쓴 값을 들고 오지 않는다.
+          if (member.labels.isNotEmpty) {
+            _forgetEffectsOf(node.members);
+          } else if (index > 0 && node.members[index - 1].statements.isEmpty) {
+            _forgetEffectsOf(guards);
+          }
+          member.statements.accept(this);
+        },
     ]);
     if (node.members.any((member) => member.labels.isNotEmpty)) {
       // `continue 라벨`은 한 case가 남긴 상태를 들고 라벨 붙은 case로 들어간다 —
@@ -1235,11 +1259,17 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   }
 
   /// [node]의 선택자 사슬에 `?.`·`?[`가 있어 그 뒤(인자·색인·우변)가 평가되지
-  /// 않을 수 있는지다. 괄호는 그 안에서 사슬을 끝낸다.
+  /// 않을 수 있는지다. 사슬은 멤버 접근·색인·호출(`f()(…)`)·`!`로 이어지고,
+  /// 괄호는 그 안에서 사슬을 끝낸다.
   static bool _shortCircuits(Expression? node) {
     var current = node;
     while (true) {
       switch (current) {
+        case FunctionExpressionInvocation(:final function):
+          current = function;
+        case PostfixExpression(:final operand, :final operator)
+            when operator.lexeme == '!':
+          current = operand;
         case MethodInvocation(:final isNullAware, :final target):
           if (isNullAware) return true;
           current = target;
