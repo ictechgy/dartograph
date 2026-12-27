@@ -303,6 +303,10 @@ class Screen {
             'driver',
           ),
         );
+        expect(
+          unverifiedRevisionNote(AnalysisGitRefusal.outputUnreadable),
+          startsWith('revision-unverified: reading the output of git failed'),
+        );
       });
 
       for (final transport in PromisorTransport.values) {

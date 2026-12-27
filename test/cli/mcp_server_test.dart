@@ -106,6 +106,14 @@ void main() {
         .toList();
   }
 
+  /// inputSchema에 맞지 않아 실행 전에 거부된 호출의 -32602 메시지다.
+  String invalidParamsOf(Map<String, Object?> response) {
+    expect(response.containsKey('result'), isFalse, reason: '$response');
+    final error = response['error'] as Map<String, Object?>;
+    expect(error['code'], -32602);
+    return error['message'] as String;
+  }
+
   String textOf(Map<String, Object?> response) =>
       (((response['result'] as Map)['content'] as List).single as Map)['text']
           as String;
@@ -504,7 +512,7 @@ void main() {
           'closedApp': true,
         },
       }),
-      // 문자열 'true'도 불리언과 같이 해석한다 — 프롬프트 인자 해석과 같은 기준.
+      // 문자열 'true'는 불리언이 아니다 — 실행 전에 거부한다.
       request(41, 'tools/call', {
         'name': verifyToolName,
         'arguments': {
@@ -515,14 +523,16 @@ void main() {
       }),
     ]);
 
-    for (final response in responses) {
-      final result = response['result'] as Map<String, Object?>;
-      expect(result['isError'], isTrue);
-      expect(
-        ((result['content'] as List).single as Map)['text'],
-        contains('closedApp is only valid for command dead'),
-      );
-    }
+    final result = responses[0]['result'] as Map<String, Object?>;
+    expect(result['isError'], isTrue);
+    expect(
+      ((result['content'] as List).single as Map)['text'],
+      contains('closedApp is only valid for command dead'),
+    );
+    expect(
+      invalidParamsOf(responses[1]),
+      'Invalid arguments: closedApp must be a boolean',
+    );
   });
 
   test(
@@ -615,7 +625,7 @@ void main() {
           .single['text'],
       contains('kinds is only valid for command dead, deps, or dup'),
     );
-    for (final response in responses.sublist(1)) {
+    for (final response in [responses[1], responses[3]]) {
       final result = response['result'] as Map<String, Object?>;
       expect(result['isError'], isTrue);
       expect(
@@ -623,6 +633,11 @@ void main() {
         contains('kinds must be a non-empty list of strings'),
       );
     }
+    // 문자열이 아닌 항목은 inputSchema 위반이라 실행 전에 거부한다.
+    expect(
+      invalidParamsOf(responses[2]),
+      'Invalid arguments: kinds must be an array of strings',
+    );
   });
 
   test(
@@ -670,14 +685,18 @@ void main() {
         }),
       ]);
 
-      for (final response in responses.sublist(0, 4)) {
-        final result = response['result'] as Map<String, Object?>;
-        expect(result['isError'], isTrue);
-        expect(
-          ((result['content'] as List).single as Map)['text'],
-          contains('must be a non-empty string'),
-        );
-      }
+      expect(
+        [
+          for (final response in responses.sublist(0, 4))
+            invalidParamsOf(response),
+        ],
+        [
+          'Invalid arguments: since must be a string',
+          'Invalid arguments: symbol must be a string',
+          'Invalid arguments: baseline must be a string',
+          'Invalid arguments: config must be a string',
+        ],
+      );
       for (final response in responses.sublist(4)) {
         expect((response['error'] as Map)['code'], -32602);
       }
@@ -817,17 +836,13 @@ void main() {
     );
     expect(text, 'exitCode: $status\n$cliOutput');
     expect(cliError.toString(), isEmpty);
-    final rejected = responses[1]['result'] as Map<String, Object?>;
-    expect(rejected['isError'], isTrue);
     expect(
-      ((rejected['content'] as List).single as Map)['text'],
-      contains('Unsupported option'),
+      invalidParamsOf(responses[1]),
+      'Invalid arguments: unknown argument "execute" for runtime_query',
     );
-    final rejectedEnv = responses[2]['result'] as Map<String, Object?>;
-    expect(rejectedEnv['isError'], isTrue);
     expect(
-      ((rejectedEnv['content'] as List).single as Map)['text'],
-      contains('Unsupported option'),
+      invalidParamsOf(responses[2]),
+      'Invalid arguments: unknown argument "env" for runtime_query',
     );
   });
 
@@ -863,11 +878,18 @@ void main() {
         ]),
         createCacheDirectory: () async => throw StateError('must stay lazy'),
       );
+      expect(responses, hasLength(invalid.length));
+      // 모르는 키와 타입·범위가 다른 limit은 inputSchema 위반(-32602)이다. 명시한
+      // null도 정수가 아니다. 어느 쪽도 실행하지 않는다.
       for (final response in responses) {
-        expect((response['result'] as Map)['isError'], isTrue);
-        expect(textOf(response), startsWith('Invalid arguments:'));
-        expect(textOf(response), isNot(contains('private-input')));
+        final message = invalidParamsOf(response);
+        expect(message, startsWith('Invalid arguments:'));
+        expect(message, isNot(contains('private-input')));
       }
+      expect(
+        invalidParamsOf(responses.last),
+        'Invalid arguments: limit must be an integer',
+      );
       expect(diagnostics.toString(), isEmpty);
     },
   );
@@ -1643,6 +1665,137 @@ void main() {
   });
 
   test(
+    'every tool refuses unknown keys and mistyped values before running',
+    () async {
+      writeSource(directory.path, 'class Foo {}');
+      Object tool(int id, String name, Map<String, Object?> arguments) =>
+          request(id, 'tools/call', {
+            'name': name,
+            'arguments': {'packageRoot': directory.path, ...arguments},
+          });
+      final responses = await exchange([
+        // 제한을 걸었다고 믿은 채 무제한 결과를 받지 않는다.
+        tool(1, impactToolName, {'symbol': 'Foo', 'depth': '5', 'bogus': 1}),
+        tool(2, impactToolName, {'symbol': 'Foo', 'depth': '5'}),
+        tool(3, impactToolName, {'symbol': 'Foo', 'limit': 0}),
+        tool(4, dependencyToolName, {'symbol': 'Foo', 'depth': 1.5}),
+        tool(5, dependencyToolName, {'symbol': 'Foo', 'withSource': 'yes'}),
+        tool(6, dependencyToolName, {'symbol': 'Foo', 'sourceContext': -1}),
+        tool(7, verifyToolName, {'command': 'dup', 'minTokens': '50'}),
+        tool(8, verifyToolName, {'command': 'dead', 'strict': 1}),
+        tool(9, verifyToolName, {'command': 'dead', 'closedApp': 'maybe'}),
+        tool(10, verifyToolName, {'command': 'dead', 'impactSymbol': 'Foo'}),
+        explore(11, directory.path, {'symbol': 'Foo', 'depth': '2'}),
+        explore(12, directory.path, {'command': 'dead', 'extra': true}),
+        tool(13, impactToolName, {
+          'changed': ['lib/a.dart', 7],
+        }),
+        request(14, 'tools/call', {
+          'name': impactToolName,
+          'arguments': ['packageRoot', directory.path],
+        }),
+        // 긴 키와 제어 문자는 그대로 되돌려 주지 않는다.
+        tool(15, impactToolName, {'symbol': 'Foo', 'a\u0007${'b' * 200}': 1}),
+      ]);
+
+      expect(
+        [
+          for (final response in responses.sublist(0, 14))
+            invalidParamsOf(response),
+        ],
+        [
+          'Invalid arguments: unknown argument "bogus" for impact_query',
+          'Invalid arguments: depth must be an integer',
+          'Invalid arguments: limit must be an integer >= 1',
+          'Invalid arguments: depth must be an integer',
+          'Invalid arguments: withSource must be a boolean',
+          'Invalid arguments: sourceContext must be an integer >= 0',
+          'Invalid arguments: minTokens must be an integer',
+          'Invalid arguments: strict must be a boolean',
+          'Invalid arguments: closedApp must be a boolean',
+          'Invalid arguments: unknown argument "impactSymbol" for verify_run',
+          'Invalid arguments: depth must be an integer',
+          'Invalid arguments: unknown argument "extra" for dartograph_explore',
+          'Invalid arguments: changed must be an array of strings',
+          'params.arguments must be an object',
+        ],
+      );
+      final clipped = invalidParamsOf(responses[14]);
+      expect(clipped, contains('"a?${'b' * 62}…"'));
+      expect(clipped.length, lessThan(160));
+    },
+  );
+
+  test('arguments match their schema type, and null matches none', () async {
+    writeSource(directory.path, 'class Foo {}');
+    Object verify(int id, Map<String, Object?> flags) =>
+        request(id, 'tools/call', {
+          'name': verifyToolName,
+          'arguments': {
+            'packageRoot': directory.path,
+            'command': 'cycles',
+            ...flags,
+          },
+        });
+    Object explore(int id, Map<String, Object?> flags) => request(
+      id,
+      'tools/call',
+      {
+        'name': dependencyToolName,
+        'arguments': {'packageRoot': directory.path, 'symbol': 'Foo', ...flags},
+      },
+    );
+
+    final responses = await exchange([
+      // strict: "true"나 null이 조용히 꺼진 게이트로 성공하지 않는다.
+      verify(1, {'strict': 'true'}),
+      verify(2, {'strict': null}),
+      verify(3, {'workspace': 'false'}),
+      verify(4, {'workspace': null}),
+      verify(5, {'closedApp': null}),
+      explore(6, {'withSource': 'false'}),
+      explore(7, {'withSource': null}),
+      explore(8, {'workspace': 'true'}),
+      // 명시한 null은 어느 타입의 값도 아니다 — 정수·문자열 자리에서도 같다.
+      explore(9, {'depth': null}),
+      explore(10, {'limit': null}),
+      explore(11, {'baseline': null}),
+      verify(12, {'kinds': null}),
+      // 선언한 타입의 값은 그대로 받고, 생략한 인자는 기본값이다.
+      verify(13, {'strict': true, 'workspace': false}),
+      explore(14, {'withSource': false, 'depth': 1}),
+    ]);
+
+    expect(
+      [for (final response in responses.take(8)) invalidParamsOf(response)],
+      [
+        'Invalid arguments: strict must be a boolean',
+        'Invalid arguments: strict must be a boolean',
+        'Invalid arguments: workspace must be a boolean',
+        'Invalid arguments: workspace must be a boolean',
+        'Invalid arguments: closedApp must be a boolean',
+        'Invalid arguments: withSource must be a boolean',
+        'Invalid arguments: withSource must be a boolean',
+        'Invalid arguments: workspace must be a boolean',
+      ],
+    );
+    expect(
+      [
+        for (final response in responses.skip(8).take(4))
+          invalidParamsOf(response),
+      ],
+      [
+        'Invalid arguments: depth must be an integer',
+        'Invalid arguments: limit must be an integer',
+        'Invalid arguments: baseline must be a string',
+        'Invalid arguments: kinds must be an array of strings',
+      ],
+    );
+    expect(textOf(responses[12]), startsWith('exitCode: 0\n'));
+    expect((responses[13]['result'] as Map)['isError'], isFalse);
+  });
+
+  test(
     'tools validate the workspace flag and forward --workspace to the CLI',
     () async {
       writeSource(directory.path, 'class Foo {}');
@@ -1710,8 +1863,8 @@ void main() {
 
       for (var index = 0; index < 4; index++) {
         expect(
-          textOf(responses[index]),
-          contains('workspace must be a boolean'),
+          invalidParamsOf(responses[index]),
+          'Invalid arguments: workspace must be a boolean',
         );
       }
       expect(textOf(responses[4]), startsWith('exitCode: 64\n'));
@@ -1730,7 +1883,10 @@ void main() {
         textOf(responses[9]),
         startsWith('routed: runtime_query\nexitCode: 2\n'),
       );
-      expect(textOf(responses[10]), contains('workspace must be a boolean'));
+      expect(
+        invalidParamsOf(responses[10]),
+        'Invalid arguments: workspace must be a boolean',
+      );
     },
   );
 

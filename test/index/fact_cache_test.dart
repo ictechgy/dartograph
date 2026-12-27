@@ -30,6 +30,50 @@ void main() {
     },
   );
 
+  test(
+    'file fact cache writes through an exclusive temp and reads regular '
+    'files only',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'dartograph-file-cache.',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final cache = FileFactCache(directory);
+      final key = 'b' * 64;
+      // 예전의 고정 임시 이름 자리에 심어 둔 링크를 따라가 쓰지 않는다.
+      final victim = File(p.join(directory.path, 'victim'));
+      Link(
+        p.join(directory.path, '$key.json.tmp.$pid'),
+      ).createSync(victim.path);
+
+      // 같은 키의 동시 쓰기가 임시 파일을 나눠 쓰지 않는다.
+      await Future.wait([
+        for (var index = 0; index < 8; index++)
+          cache.write(key, '{"writer":$index}' * 2000),
+      ]);
+
+      expect(victim.existsSync(), isFalse);
+      final stored = (await cache.read(key))!;
+      expect(stored, matches(RegExp(r'^(\{"writer":(\d)\})(\1)+$')));
+      expect(
+        directory.listSync().map((entry) => p.basename(entry.path)).toSet(),
+        {'$key.json', '$key.json.tmp.$pid'},
+      );
+
+      // 캐시 자리의 FIFO는 열기 전에 거부한다(쓰는 쪽이 없으면 영구 대기한다).
+      final fifoKey = 'c' * 64;
+      final made = await Process.run('mkfifo', [
+        p.join(directory.path, '$fifoKey.json'),
+      ]);
+      expect(made.exitCode, 0, reason: '${made.stderr}');
+      await expectLater(
+        cache.read(fifoKey).timeout(const Duration(seconds: 10)),
+        throwsFormatException,
+      );
+    },
+    skip: Platform.isWindows ? 'the fixture uses POSIX links and FIFOs' : false,
+  );
+
   test('default cache location is outside the analyzed project', () async {
     final root = await Directory.systemTemp.createTemp(
       'dartograph-untrusted-project.',

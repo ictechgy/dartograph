@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:analyzer/dart/analysis/results.dart';
 import 'package:dartograph/dartograph.dart';
+import 'package:dartograph/src/analysis/impact_analyzer.dart';
+import 'package:dartograph/src/analysis/reachability_analyzer.dart';
 import 'package:dartograph/src/index/analyzer_graph_index.dart';
 import 'package:dartograph/src/index/dependency_tools.dart';
 import 'package:dartograph/src/index/incremental_cache.dart';
@@ -34,6 +36,70 @@ void main() {
       expect(result.packageImports['pkg_a'], isNotEmpty);
     },
   );
+
+  test('a plugin class belongs to the innermost workspace member', () async {
+    final workspace = await _makeWorkspace();
+    addTearDown(() => workspace.delete(recursive: true));
+    await File('${workspace.path}/pubspec.yaml').writeAsString('''
+name: ws_root
+environment:
+  sdk: ^3.8.0
+workspace:
+  - pkgs/pkg_a
+  - pkgs/pkg_a/sub
+  - pkgs/pkg_b
+''');
+    // pkg_a가 선언한 진입점 클래스는 pkg_a 안에 없고, 그 아래 다른 멤버에만 있다.
+    await File('${workspace.path}/pkgs/pkg_a/pubspec.yaml').writeAsString('''
+name: pkg_a
+environment:
+  sdk: ^3.8.0
+resolution: workspace
+flutter:
+  plugin:
+    platforms:
+      linux:
+        dartPluginClass: Plug
+''');
+    await Directory(
+      '${workspace.path}/pkgs/pkg_a/sub/lib',
+    ).create(recursive: true);
+    await File('${workspace.path}/pkgs/pkg_a/sub/pubspec.yaml').writeAsString(
+      '''
+name: pkg_sub
+environment:
+  sdk: ^3.8.0
+resolution: workspace
+''',
+    );
+    await File(
+      '${workspace.path}/pkgs/pkg_a/sub/lib/plug.dart',
+    ).writeAsString('class Plug {\n  static void registerWith() {}\n}\n');
+    final pub = await Process.run(Platform.resolvedExecutable, const [
+      'pub',
+      'get',
+      '--offline',
+    ], workingDirectory: workspace.path);
+    expect(pub.exitCode, 0, reason: pub.stderr as String);
+
+    final result = await AnalyzerGraphIndex(
+      aggregateWorkspace: true,
+      userCacheEnvironment: const {},
+    ).index(workspace.path);
+
+    final plug = result.graph.nodes.keys.singleWhere(
+      (id) => id.endsWith('::Plug'),
+    );
+    expect(
+      result.graph.nodes[plug]!.sourceUri,
+      'project:pkgs/pkg_a/sub/lib/plug.dart',
+    );
+    expect(result.retentionRoots[plug], isNull);
+    expect(
+      result.limitations,
+      contains(AnalyzerLimitation.unresolvedPluginEntryPoint),
+    );
+  });
 
   test(
     'workspace root scan reports unindexed member packages as a limitation',
@@ -553,6 +619,117 @@ include:
         expect(single.any(hasMember), isFalse);
       },
     );
+  });
+
+  group('workspace member tests and generated files', () {
+    late Directory workspace;
+    late AnalyzerGraphResult result;
+
+    setUp(() async {
+      workspace = await _makeWorkspace();
+      addTearDown(() => workspace.delete(recursive: true));
+      final member = '${workspace.path}/pkgs/pkg_a';
+      await File('$member/lib/a.dart').writeAsString('''
+class Foo { void call() {} }
+
+void testHelper() {}
+''');
+      await Directory('$member/test').create();
+      await File('$member/test/a_test.dart').writeAsString('''
+import 'package:pkg_a/a.dart';
+
+void main() { testHelper(); }
+''');
+      // 대조군: 패키지 소유 경로가 아닌 일반 `lib/test/` 폴더는 테스트가 아니다.
+      await Directory('$member/lib/test').create();
+      await File('$member/lib/test/fake.dart').writeAsString('''
+import 'package:pkg_a/a.dart';
+
+void notATest() { testHelper(); }
+''');
+      // 원본보다 오래된 생성 파일.
+      await File('$member/lib/x.dart').writeAsString("part 'x.g.dart';\n");
+      final generated = File('$member/lib/x.g.dart');
+      await generated.writeAsString("part of 'x.dart';\n");
+      await generated.setLastModified(
+        DateTime.now().subtract(const Duration(days: 1)),
+      );
+      result = await AnalyzerGraphIndex(
+        aggregateWorkspace: true,
+      ).index(workspace.path);
+    });
+
+    List<String> memberRoots() => [
+      for (final package in result.workspacePackages) package.path,
+    ];
+
+    test('impact lists a member test as a test candidate', () {
+      const helper = 'package:pkg_a/a.dart::testHelper';
+      final report = ImpactAnalysis.analyze(
+        result.graph.snapshot(),
+        changedSymbols: const [helper],
+        packageRoots: memberRoots(),
+      );
+
+      expect(report.tests.map((test) => test.source), [
+        'pkgs/pkg_a/test/a_test.dart',
+      ]);
+      expect(report.coverage.relatedTests, 1);
+      final coverage = report.risk.factors.singleWhere(
+        (factor) => factor.name == 'test-coverage',
+      );
+      expect(coverage.weight, 0);
+      // 영향 목록에는 테스트가 아닌 사용자도 그대로 있다.
+      expect(
+        report.impacted.map((item) => item.id),
+        contains('package:pkg_a/test/fake.dart::notATest'),
+      );
+
+      // 소유 패키지를 모르면 예전처럼 테스트가 빠지고 위험 점수가 붙는다.
+      final unowned = ImpactAnalysis.analyze(
+        result.graph.snapshot(),
+        changedSymbols: const [helper],
+      );
+      expect(unowned.tests, isEmpty);
+    });
+
+    test('test-only reporting sees a member test directory', () {
+      const helper = 'package:pkg_a/a.dart::testHelper';
+      // 일반 폴더의 사용자를 빼야 테스트 전용이 된다 — 그 선언을 루트에서 뺀다.
+      final graph = result.graph.snapshot();
+      final roots = Map.of(result.retentionRoots)
+        ..removeWhere((_, reason) => reason == RetentionReason.publicApi);
+      final withFake = ReachabilityAnalyzer().testOnlyDeclarations(
+        graph,
+        roots: roots,
+        packageRoots: memberRoots(),
+      );
+      expect(
+        withFake.map((finding) => finding.id),
+        contains(helper),
+        reason: 'lib/test/fake.dart is not reachable in a closed app',
+      );
+      // 테스트 디렉터리 자체의 선언은 답에서 빠진다.
+      expect(
+        withFake.map((finding) => finding.source),
+        isNot(contains('project:pkgs/pkg_a/test/a_test.dart')),
+      );
+      final unowned = ReachabilityAnalyzer().testOnlyDeclarations(
+        graph,
+        roots: roots,
+      );
+      expect(unowned.map((finding) => finding.id), isNot(contains(helper)));
+    });
+
+    test('a stale generated file in a member is reported', () {
+      expect(
+        result.limitationDetails,
+        contains(
+          'generated-code-staleness: 1 generated file(s) are older than '
+          'their source',
+        ),
+      );
+    });
   });
 
   test(

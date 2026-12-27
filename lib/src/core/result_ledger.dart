@@ -1,7 +1,25 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
+
+import 'config_source.dart';
+
+/// 원장 한 줄의 바이트 상한이다. 개행 없는 거대한 파일이 한 줄 버퍼로 메모리를
+/// 채우지 않게 한다. 읽기와 쓰기가 같은 상한을 쓴다 — 쓰기가 넘는 줄을 남기면
+/// 읽기는 그 실행을 통째로 건너뛴다.
+const ledgerLineLimit = 1024 * 1024;
+
+/// 실패 항목을 모두 빼도 한 줄이 [ledgerLineLimit]을 넘어 쓰지 않았다.
+final class LedgerLineLimitException implements Exception {
+  /// 이유만 남긴다(값은 싣지 않는다).
+  const LedgerLineLimitException();
+
+  @override
+  String toString() =>
+      'LedgerLineLimitException: the entry does not fit in one ledger line';
+}
 
 /// 검증 원장 한 줄이다. 한 번 쓰인 줄은 다시 쓰지 않는다.
 ///
@@ -19,6 +37,7 @@ final class LedgerEntry {
     this.commit,
     this.inputs = const {},
     this.failedItems = const [],
+    this.failedItemsOmitted = 0,
   });
 
   /// 기록 시각(UTC)이다.
@@ -47,13 +66,19 @@ final class LedgerEntry {
   /// 정의하지 않는 명령(graph·query 등)은 빈 목록이다.
   final List<String> failedItems;
 
+  /// 줄 상한 때문에 [failedItems]에 싣지 못한 식별자 수다. 0이 아니면
+  /// [failedItems]는 보고 순서의 앞부분이다.
+  final int failedItemsOmitted;
+
   /// JSON 표현이다. `inputs` 키를 사전순으로 고정해 같은 입력이 같은 byte로
   /// 직렬화되게 한다(`failedItems`는 보고 순서가 의미라 그대로 둔다).
+  /// `failedItemsOmitted`는 0이 아닐 때만 싣는다.
   Map<String, Object?> toJson() => {
     'command': command,
     'commit': commit,
     'exitCode': exitCode,
     'failedItems': failedItems,
+    if (failedItemsOmitted > 0) 'failedItemsOmitted': failedItemsOmitted,
     'inputs': {
       for (final key in inputs.keys.toList()..sort()) key: inputs[key],
     },
@@ -85,6 +110,7 @@ final class LedgerEntry {
       }
     }
     final commit = value['commit'];
+    final omitted = value['failedItemsOmitted'];
     return LedgerEntry(
       recordedAt: recordedAt,
       toolVersion: '${value['toolVersion']}',
@@ -93,8 +119,45 @@ final class LedgerEntry {
       commit: commit is String ? commit : null,
       inputs: inputs,
       failedItems: failedItems,
+      failedItemsOmitted: omitted is int && omitted > 0 ? omitted : 0,
     );
   }
+
+  /// 한 줄이 [ledgerLineLimit]에 들도록 [failedItems]의 뒤를 덜어 낸 항목이다.
+  /// 이미 들면 자신이다. 덜어 낸 수는 [failedItemsOmitted]에 더한다.
+  ///
+  /// 실패 항목을 모두 빼도 넘으면 [LedgerLineLimitException]이다.
+  LedgerEntry fittedToLine() {
+    if (_lineBytes(this) <= ledgerLineLimit) return this;
+    final total = failedItems.length + failedItemsOmitted;
+    // 생략 수의 자릿수는 전부 생략했을 때가 가장 길다.
+    var budget =
+        ledgerLineLimit - _lineBytes(_withFailedItems(const [], total));
+    if (budget < 0) throw const LedgerLineLimitException();
+    var kept = 0;
+    for (final item in failedItems) {
+      final cost = utf8.encode(jsonEncode(item)).length + 1;
+      if (cost > budget) break;
+      budget -= cost;
+      kept++;
+    }
+    return _withFailedItems(failedItems.sublist(0, kept), total - kept);
+  }
+
+  LedgerEntry _withFailedItems(List<String> items, int omitted) => LedgerEntry(
+    recordedAt: recordedAt,
+    toolVersion: toolVersion,
+    command: command,
+    exitCode: exitCode,
+    commit: commit,
+    inputs: inputs,
+    failedItems: items,
+    failedItemsOmitted: omitted,
+  );
+
+  /// 직렬화한 한 줄의 바이트 수다. 잘린 앞줄을 닫는 개행과 줄 끝 개행을 더한다.
+  static int _lineBytes(LedgerEntry entry) =>
+      utf8.encode(jsonEncode(entry.toJson())).length + 2;
 }
 
 /// 원장을 읽은 결과다. 손상 줄을 숨기지 않고 함께 돌려준다.
@@ -139,7 +202,14 @@ final class ResultLedger {
   /// 쓰기 도중 프로세스가 죽으면 마지막 줄이 잘릴 수 있다. 그 경우는 [read]가
   /// 손상 줄로 세고 건너뛴다(복구 경로). 원장은 그대로 두고 다음 append부터
   /// 정상으로 돌아오며, 지우거나 고치지 않는다.
-  Future<void> append(LedgerEntry entry) async {
+  ///
+  /// 쓰기 전에 [read]와 같은 줄 상한을 적용한다. 넘는 항목은
+  /// [LedgerEntry.fittedToLine]으로 실패 항목의 뒤를 덜어 내고 덜어 낸 수를 함께
+  /// 적는다 — 상한을 넘는 줄을 그대로 쓰면 읽기가 그 실행을 손상 줄로 버린다.
+  /// 실제로 쓴 항목을 돌려준다. 실패 항목을 모두 빼도 넘으면 쓰지 않고
+  /// [LedgerLineLimitException]을 던진다.
+  Future<LedgerEntry> append(LedgerEntry entry) async {
+    final written = entry.fittedToLine();
     await Directory(directory).create(recursive: true);
     // 앞선 쓰기가 중단돼 마지막 줄이 개행 없이 잘렸으면 먼저 개행을 넣는다.
     // 그대로 append하면 새 항목이 잘린 줄에 이어 붙어 한 줄이 되고,
@@ -155,7 +225,7 @@ final class ResultLedger {
         await reader.close();
       }
     }
-    final line = '$prefix${jsonEncode(entry.toJson())}\n';
+    final line = '$prefix${jsonEncode(written.toJson())}\n';
     final handle = await file.open(mode: FileMode.append);
     try {
       handle.writeStringSync(line);
@@ -163,41 +233,81 @@ final class ResultLedger {
     } finally {
       await handle.close();
     }
+    return written;
   }
 
   /// 원장을 읽는다. [commit]을 주면 그 커밋의 항목만 고른다.
   ///
   /// 빈 줄은 건너뛴 줄로 세지 않는다. 파싱 실패 줄만
   /// [LedgerReadResult.skippedLines]에 들어간다 — 잘린 마지막 줄이 대표적이다.
+  /// 줄은 바이트에서 개행으로 먼저 자른 뒤 줄마다 디코드한다. 그래야 다중 바이트
+  /// UTF-8 문자 중간에서 잘린 줄이나 [ledgerLineLimit]을 넘는 줄이 그 줄 하나의
+  /// 손상으로 남고 읽기 전체를 실패시키지 않는다.
+  ///
+  /// 원장 자리에 정규 파일이 아닌 것(FIFO·장치)이 있으면 열기 전에
+  /// [NonRegularFileException]으로 실패한다.
   Future<LedgerReadResult> read({String? commit}) async {
-    if (!file.existsSync()) {
+    if (!await regularFileExists(file)) {
       return const LedgerReadResult(entries: [], skippedLines: 0);
     }
     final entries = <LedgerEntry>[];
     var skipped = 0;
-    // 원장은 append-only로 무한정 자란다 — 전체를 한 리스트로 올리지 않고
-    // 줄 단위로 흘려보낸다.
-    await for (final line
-        in file
-            .openRead()
-            .transform(utf8.decoder)
-            .transform(const LineSplitter())) {
-      final trimmed = line.trim();
-      if (trimmed.isEmpty) continue;
-      Object? decoded;
+    void consume(List<int> bytes) {
+      final String line;
       try {
-        decoded = jsonDecode(trimmed);
+        line = utf8.decode(bytes).trim();
       } on FormatException {
         skipped++;
-        continue;
+        return;
+      }
+      if (line.isEmpty) return;
+      Object? decoded;
+      try {
+        decoded = jsonDecode(line);
+      } on FormatException {
+        skipped++;
+        return;
       }
       final entry = LedgerEntry.fromJson(decoded);
       if (entry == null) {
         skipped++;
-        continue;
+        return;
       }
-      if (commit != null && entry.commit != commit) continue;
+      if (commit != null && entry.commit != commit) return;
       entries.add(entry);
+    }
+
+    // 원장은 append-only로 무한정 자란다 — 전체를 한 리스트로 올리지 않고
+    // 줄 단위로 흘려보낸다. 상한을 넘은 줄은 버퍼를 비우고 다음 개행까지 버린다.
+    final pending = BytesBuilder(copy: false);
+    var oversized = false;
+    await for (final chunk in file.openRead()) {
+      var start = 0;
+      while (start < chunk.length) {
+        final newline = chunk.indexOf(0x0a, start);
+        final end = newline < 0 ? chunk.length : newline;
+        if (!oversized) {
+          if (pending.length + (end - start) > ledgerLineLimit) {
+            oversized = true;
+            pending.clear();
+          } else {
+            pending.add(chunk.sublist(start, end));
+          }
+        }
+        if (newline < 0) break;
+        if (oversized) {
+          skipped++;
+          oversized = false;
+        } else {
+          consume(pending.takeBytes());
+        }
+        start = newline + 1;
+      }
+    }
+    if (oversized) {
+      skipped++;
+    } else if (pending.isNotEmpty) {
+      consume(pending.takeBytes());
     }
     return LedgerReadResult(entries: entries, skippedLines: skipped);
   }

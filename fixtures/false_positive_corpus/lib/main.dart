@@ -1,4 +1,5 @@
 import 'callables.dart';
+import 'contracts.dart';
 import 'enums.dart';
 import 'model.dart';
 import 'operators.dart';
@@ -31,6 +32,8 @@ void main() {
   print('${validator('x')} ${format(' y ')} ${IdleCallable().hashCode}');
   // 필드를 객체 패턴(if-case·switch 문·switch 식)으로만 읽는다.
   print(describeReading(Envelope(Reading(-1, 'north', 0))));
+  // 구현이 상위 클래스·mixin에서 오는 계약과 관계 패턴의 연산자를 쓴다.
+  print(runContracts());
 }
 
 String routeFactory(String route) => route == '/settings' ? 'settings' : 'home';

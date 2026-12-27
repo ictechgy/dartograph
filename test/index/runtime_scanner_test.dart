@@ -83,6 +83,67 @@ String? byKey(String key) => Platform.environment[key];
       );
     });
 
+    test('import 접두사가 붙은 dart:io·dart:isolate·dart:ffi도 같은 사실이다', () async {
+      // `import 'dart:io' as io`이면 수신 타입이 `io.Process`(접두사 식별자)다.
+      final facts = await scan({
+        'lib/prefixed.dart': '''import 'dart:ffi' as ffi;
+import 'dart:io' as io;
+import 'dart:isolate' as iso;
+
+String? token() => io.Platform.environment['SECRET_KEY'];
+Map<String, String> all() => io.Platform.environment;
+Future<void> run() => io.Process.run('mytool', const []);
+void sync() => io.Process.runSync('othertool', const []);
+Future<void> spawn() => iso.Isolate.spawnUri(Uri.parse('worker.dart'), [], null);
+void native() => ffi.DynamicLibrary.open('libnative.so');
+''',
+      });
+      final env = ofKind(facts, RuntimeFactKind.env);
+      expect(env.map((fact) => fact.name), contains('SECRET_KEY'));
+      expect(
+        named(env, 'SECRET_KEY').channel,
+        RuntimeFactChannel.processEnvironment,
+      );
+      expect(
+        env.where((fact) => fact.detail == 'Platform.environment (whole map)'),
+        hasLength(1),
+      );
+      final loads = ofKind(facts, RuntimeFactKind.dynamicLoad);
+      expect(
+        loads.map((fact) => fact.name),
+        containsAll(['mytool', 'othertool']),
+      );
+      expect(named(loads, 'mytool').channel, RuntimeFactChannel.executable);
+      expect(
+        facts.map((fact) => fact.detail),
+        containsAll([
+          contains('Isolate.spawnUri'),
+          contains('DynamicLibrary.open'),
+        ]),
+      );
+    });
+
+    test('접두사 뒤의 동명 사용자 타입은 dart:io로 보지 않는다', () async {
+      final facts = await scan({
+        'lib/own.dart': '''
+class Process {
+  static void run(String name, List<String> args) {}
+}
+
+class Platform {
+  static const environment = <String, String>{};
+}
+''',
+        'lib/use.dart': '''import 'own.dart' as own;
+
+void run() => own.Process.run('mytool', const []);
+String? token() => own.Platform.environment['SECRET_KEY'];
+''',
+      });
+      expect(ofKind(facts, RuntimeFactKind.env), isEmpty);
+      expect(ofKind(facts, RuntimeFactKind.dynamicLoad), isEmpty);
+    });
+
     test('동명의 사용자 정의 메서드는 dart-define으로 보지 않는다', () async {
       final facts = await scan({
         'lib/env.dart': '''class Config {

@@ -1,6 +1,7 @@
 import '../core/graph_edge.dart';
 import '../core/graph_node.dart';
 import '../core/graph_snapshot.dart';
+import '../core/test_source.dart';
 
 /// 변경 씨앗에서 전이적으로 영향을 받는 심볼 하나다.
 ///
@@ -316,13 +317,19 @@ abstract final class ImpactAnalysis {
   /// 센다 — 탐색 자체는 제한하지 않아 개수·위험도가 잘림에 좌우되지 않는다.
   /// [ImpactCoverage.missedWithoutPrecheck]도 같은 항목으로 자른다. 최단 경로는
   /// 보고하는 항목과 테스트에만 만든다.
+  ///
+  /// [packageRoots]는 `--workspace`가 집계한 멤버 패키지의 스캔 루트 기준
+  /// 경로다. 멤버의 `pkgs/a/test/…`를 그 패키지의 테스트로 판정하는 데 쓴다 —
+  /// 없으면 멤버 테스트가 영향 목록에는 있는데 테스트 후보와 위험 점수에서 빠진다.
   static ImpactReport analyze(
     GraphSnapshot graph, {
     Set<String> changedSources = const {},
     Iterable<String> changedSymbols = const [],
     int? maxDepth,
     int? limit,
+    Iterable<String> packageRoots = const [],
   }) {
+    final ownerRoots = packageRoots.toList();
     final nodeById = <String, GraphNode>{
       for (final node in graph.nodes) node.id: node,
     };
@@ -452,7 +459,7 @@ abstract final class ImpactAnalysis {
       final source = node.sourceUri;
       final reached = (id: id, depth: depths[id]!, node: node, index: index);
       impacted.add(reached);
-      if (source != null && _isTestSource(_toPath(source))) {
+      if (source != null && _isTestSource(source, ownerRoots)) {
         final key = _toPath(source);
         final existing = testsBySource[key];
         if (existing == null || reached.depth < existing.depth) {
@@ -883,10 +890,16 @@ abstract final class ImpactAnalysis {
       : sourceUri;
 
   /// 테스트 디렉터리 소스인지 판정한다.
-  static bool _isTestSource(String path) =>
-      path.startsWith('test/') ||
-      path.startsWith('integration_test/') ||
-      path.startsWith('test_driver/');
+  ///
+  /// 공통 판정([isTestSourceUri])에 `test_driver/`(flutter_driver 진입점)를
+  /// 더한다. 둘 다 소유 패키지 기준 경로로 본다.
+  static bool _isTestSource(String sourceUri, List<String> packageRoots) =>
+      isTestSourceUri(sourceUri, packageRoots: packageRoots) ||
+      (packageRelativeSourcePath(
+            sourceUri,
+            packageRoots: packageRoots,
+          )?.startsWith('test_driver/') ??
+          false);
 }
 
 /// 영향 BFS가 도달한 씨앗 밖 정점이다. [index]는 BFS queue의 위치다. 경로는

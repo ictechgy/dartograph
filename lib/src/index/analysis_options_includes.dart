@@ -12,6 +12,10 @@ import '../core/config_source.dart';
 /// 않는다. 키 해시 쪽은 분석 입력 상한으로 따로 막는다.
 const _optionsParseLimit = 1024 * 1024;
 
+/// `package:` include를 풀려고 package config를 읽는 최대 크기다(색인의 package
+/// config 상한과 같다).
+const _packageConfigParseLimit = 16 * 1024 * 1024;
+
 /// [options]에서 시작해 `include:`로 닿는 옵션 파일들이다([options] 자신은 빼고,
 /// 처음 만난 순서).
 ///
@@ -122,7 +126,15 @@ File? _resolveInclude(String value, File from, Map<String, Uri> packages) {
 Map<String, Uri> _packageLibraries(File file) {
   final Object? document;
   try {
-    document = jsonDecode(file.readAsStringSync());
+    // 정규 파일만, 상한까지만 읽는다. 장치·FIFO와 상한 초과는
+    // [FormatException]이라 읽지 못한 문서와 같이 패키지 없이 해석한다.
+    document = jsonDecode(
+      readBoundedFileSync(
+        file,
+        _packageConfigParseLimit,
+        tooLargeMessage: 'package config exceeds the size limit',
+      ),
+    );
   } on FileSystemException {
     return const {};
   } on FormatException {

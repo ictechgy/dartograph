@@ -115,7 +115,7 @@ dartograph dead --format github-actions \
   --baseline .dartograph-baseline.json --since origin/main .
 
 # standalone apps: drop public-API retention; audit pubspec hygiene
-dartograph dead --closed-app .
+dartograph dead --closed-app --format text .
 dartograph deps .
 
 # symbol queries
@@ -201,7 +201,8 @@ Full arguments, output formats, exit codes, and CI examples live in
   enclosing declaration's dartograph id, the same id space as `impact`.
   Unproven paths, verbs and identities stay dynamic facts or limitations. The
   templates agree with the requests the real libraries sent to a local mock
-  server, and the shared isthmus conformance vectors pass 101/101 — see
+  server, and the shared isthmus http conformance vectors pass 101/101 (115/115
+  with the 14 `sql-relations` cases that `schema` runs) — see
   [HTTP routes](doc/HTTP-ROUTES.md) (Korean).
 - `impact --format language-traversal` emits an isthmus
   `language-traversal` v1 document for `trace`: one pass over many roots
@@ -413,14 +414,47 @@ Limitations:
   in its aliased type, so `typedef Models = List<Model>` keeps `Model`
   reachable wherever `Models` is used. Querying a typedef reports `notFound`,
   unused typedefs are not reported, and a declaration referenced only from the
-  body of an unused typedef is reported as unreachable.
+  body of an unused typedef is reported as unreachable. A typedef exported from
+  the entry library keeps its target as public API.
+- A declaration exported from the entry library also retains the same-package
+  declarations a consumer reaches through it — its supertypes and their public
+  members, and the types in its public signatures — as public API, to a fixed
+  point. `--closed-app` drops them together with the exported declarations;
+  retention from `dartograph.yaml`, an analyzer plugin class or a builder
+  factory is applied first and survives `--closed-app`.
 - Members that override an inherited member (with or without `@override`),
   including instance fields that implement an inherited getter or setter
   (`@override final String message;`), are retained as roots, because calls dispatched through a supertype or a framework
   are not graph edges. A class kept alive only by such members, such as an
   unused widget that overrides `build()`, is not reported by `dead`;
   `dead --report-override-only` lists these declarations at info severity.
+  A member that fulfils a supertype contract only through inheritance
+  (`class Both extends BaseImpl implements Contract {}` taking `perform()` from
+  `BaseImpl`) is retained the same way.
 - Dynamic calls and native behavior cannot be fully proven by a static graph.
+  A method call, property access, index, operator or function call on a
+  `dynamic` or unresolved receiver marks the file with
+  `source-unresolved-invocations`; the member it uses may still be reported.
+- The analysis cache key covers the standard source directories (including a
+  nested `build/` such as `lib/build/`; only the package-root `build/` is
+  skipped as build output). A file read through a relative import or `part`
+  from outside the package root, or from a hidden or root `build` directory,
+  is outside the key: the result is then not cached and a
+  `cache-external-imports:` limitation counts those files. The same holds for
+  a `file:` library outside the package root that a dependency re-exports.
+  The `build/` directory of a package nested in a source directory (next to
+  `example/pubspec.yaml`) is build output too. A file is covered when the key
+  enumerated it, whatever its path looks like: `lib/.dart_tool/` and
+  `tool/lib/build/.generated/` are outside the key. The key is matched against
+  the path that was read: a link in such a place is outside the key even when it
+  points at an enumerated file, and so is a file of a local path dependency in a
+  directory the enumeration skips (`package:dep/.dart_tool/…`). Where a path
+  leads is part of the key too: the links that were followed, duplicate links
+  that were skipped, and the directory a `package_config.json` package root
+  or library directory reaches through a link — the analyzed package's own
+  `packageUri` included. Incremental runs match a changed file and its
+  importers by the real file, so an import through a second link to the same
+  directory is resolved again too.
 - Symbolic links inside the project are followed like the analyzer does, but a
   directory reached through links is read only once. When several link paths
   resolve to the same directory, only the first in name order is analyzed; a

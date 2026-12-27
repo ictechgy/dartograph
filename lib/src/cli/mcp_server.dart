@@ -313,6 +313,15 @@ Future<int> _serveMcpRequests({
           continue;
         }
         final arguments = params['arguments'];
+        if (arguments != null && arguments is! Map<String, Object?>) {
+          _writeError(
+            output,
+            id,
+            _invalidParams,
+            'params.arguments must be an object',
+          );
+          continue;
+        }
         Map<String, Object?>? result;
         try {
           result = await _callTool(
@@ -325,6 +334,10 @@ Future<int> _serveMcpRequests({
             createScratch: scratchFactory,
             rootBoundary: rootBoundary,
           );
+        } on _InvalidToolArguments catch (invalid) {
+          // 선언한 inputSchema에 맞지 않는 호출은 실행하지 않는다.
+          _writeError(output, id, _invalidParams, invalid.message);
+          continue;
         } on Object catch (exception) {
           // 도구 실행 중 예상 못 한 예외는 프로토콜 오류로 답하고 진단은
           // stderr로 보낸다(stdout에는 JSON-RPC만).
@@ -1005,6 +1018,89 @@ String _deadPrompt(String packageRoot, Object? closedApp) {
       'limitations list first.';
 }
 
+/// 도구 호출의 인자가 그 도구의 `inputSchema`에 맞지 않는다(JSON-RPC -32602).
+final class _InvalidToolArguments implements Exception {
+  const _InvalidToolArguments(this.message);
+
+  /// 어느 인자가 왜 틀렸는지다. 값 원문은 싣지 않는다.
+  final String message;
+}
+
+/// 도구 [name]의 `inputSchema`로 [arguments]의 모양을 검사해 돌려준다.
+///
+/// 스키마는 `additionalProperties: false`를 광고한다. 그런데 모르는 키와 타입이
+/// 다른 값을 조용히 버리면, `depth: "5"`를 준 에이전트는 제한을 걸었다고 믿은 채
+/// 무제한 결과를 받고 `strict: "true"`는 게이트를 끈 것과 같아진다. 그래서 선언에
+/// 없는 키, 선언과 다른 JSON 타입, `minimum`보다 작은 정수, 문자열이 아닌 배열
+/// 항목은 실행 전에 [_InvalidToolArguments]로 거부한다.
+///
+/// 명시한 값은 선언한 타입 그대로만 받는다. 불리언은 JSON `true`·`false`이고
+/// 문자열 `'true'`·`'false'`는 거부한다 — 게이트(`strict`)와 범위(`workspace`)를
+/// 켜는 값이라, 바꿔 읽으면 호출자가 켰다고 믿는 게이트가 조용히 꺼진 채 성공한다.
+/// null은 어느 타입의 값도 아니다: `depth: null`을 주지 않은 것으로 보면 제한을
+/// 걸었다고 믿는 호출이 기본값으로 성공한다. 인자를 쓰지 않으려면 키를 뺀다.
+/// 값의 의미(빈 문자열, 열거 값, 인자 조합, 경로 경계)는 도구별 검사가 지금처럼
+/// 도구 결과의 인자 오류로 답한다.
+Map<String, Object?> _schemaCheckedArguments(
+  String name,
+  Map<String, Object?> arguments,
+) {
+  final definition = _toolDefinitions.firstWhere(
+    (tool) => tool['name'] == name,
+  );
+  final schema = definition['inputSchema']! as Map<String, Object?>;
+  final properties = schema['properties']! as Map<String, Object?>;
+  final unknown = arguments.keys.where((key) => !properties.containsKey(key));
+  if (unknown.isNotEmpty) {
+    final names = unknown.map(_quotedArgumentName).toList()..sort();
+    throw _InvalidToolArguments(
+      'Invalid arguments: unknown argument ${names.join(', ')} for $name',
+    );
+  }
+  final checked = <String, Object?>{};
+  for (final entry in arguments.entries) {
+    final value = entry.value;
+    final property = properties[entry.key]! as Map<String, Object?>;
+    checked[entry.key] = switch (property['type']) {
+      'string' when value is String => value,
+      'boolean' when value is bool => value,
+      'integer' when value is int => _withinMinimum(entry.key, value, property),
+      'array' when value is List && value.every((item) => item is String) =>
+        value,
+      'array' => throw _InvalidToolArguments(
+        'Invalid arguments: ${entry.key} must be an array of strings',
+      ),
+      final type => throw _InvalidToolArguments(
+        'Invalid arguments: ${entry.key} must be ${_typeArticle(type)}',
+      ),
+    };
+  }
+  return checked;
+}
+
+int _withinMinimum(String key, int value, Map<String, Object?> property) {
+  final minimum = property['minimum'];
+  if (minimum is int && value < minimum) {
+    throw _InvalidToolArguments(
+      'Invalid arguments: $key must be an integer >= $minimum',
+    );
+  }
+  return value;
+}
+
+String _typeArticle(Object? type) =>
+    type == 'integer' ? 'an integer' : 'a $type';
+
+/// 오류에 싣는 인자 키 이름이다. 클라이언트가 준 값이라 길이를 자르고 제어
+/// 문자를 뺀다.
+String _quotedArgumentName(String key) {
+  final printable = key.replaceAll(RegExp(r'[\x00-\x1f\x7f]'), '?');
+  final clipped = printable.length > 64
+      ? '${printable.substring(0, 64)}…'
+      : printable;
+  return '"$clipped"';
+}
+
 Future<Map<String, Object?>?> _callTool({
   required String name,
   required Map<String, Object?> arguments,
@@ -1020,6 +1116,7 @@ Future<Map<String, Object?>?> _callTool({
       name != _runtimeToolName) {
     return null;
   }
+  arguments = _schemaCheckedArguments(name, arguments);
   final root = arguments['packageRoot'];
   if (root is! String || root.trim().isEmpty) {
     return _toolError('packageRoot is required and must be a non-empty string');
@@ -1312,9 +1409,9 @@ Future<Map<String, Object?>> _verifyTool({
   final args = <String>[command];
   if (arguments['strict'] == true) args.add('--strict');
   // closed-app은 dead의 전제를 바꾸는 플래그다 — 다른 명령에 붙이면 호출
-  // 의도가 없는데 조용히 무시되므로 오류로 답한다. 'true' 문자열도 불리언과
-  // 같이 해석한다(_deadPrompt의 인자 해석과 같은 기준).
-  if (arguments['closedApp'] == true || arguments['closedApp'] == 'true') {
+  // 의도가 없는데 조용히 무시되므로 오류로 답한다. 불리언이 아닌 값은
+  // inputSchema 검사가 실행 전에 거부했다.
+  if (arguments['closedApp'] == true) {
     if (command != 'dead') {
       return _toolError('closedApp is only valid for command dead');
     }
@@ -1581,19 +1678,19 @@ Future<Map<String, Object?>> _exploreTool({
 
 /// `workspace` 인자를 검사해 참이면 `--workspace`를 인자 목록에 붙인다.
 ///
-/// 불리언이 아닌 값·`'true'`가 아닌 문자열은 의도 없는 옵션과 같이 오류로
-/// 답한다 — 그래프 범위를 바꾸는 플래그를 조용히 무시하지 않기 위해서다.
-/// `closedApp`과 같은 기준으로 `'true'` 문자열도 참으로 해석한다.
+/// 불리언이 아닌 값은 의도 없는 옵션과 같이 오류로 답한다 — 그래프 범위를
+/// 바꾸는 플래그를 조용히 무시하지 않기 위해서다. `tools/call`은 inputSchema
+/// 검사가 먼저 거부하므로, 여기는 그 검사를 지나지 않는 호출의 방어선이다.
 Map<String, Object?>? _appendWorkspace(
   List<String> args,
   Map<String, Object?> arguments,
 ) {
   final workspace = arguments['workspace'];
-  if (workspace == true || workspace == 'true') {
+  if (workspace == true) {
     args.add('--workspace');
     return null;
   }
-  if (workspace != null && workspace != false && workspace != 'false') {
+  if (workspace != null && workspace != false) {
     return _toolError('workspace must be a boolean');
   }
   return null;

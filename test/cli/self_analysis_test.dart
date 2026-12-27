@@ -1,15 +1,14 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:test/test.dart';
+
+import '../support/cli_process_support.dart';
 
 void main() {
   test(
     'the released package has no unreachable product declarations',
     () async {
-      final result = await Process.run(Platform.resolvedExecutable, [
-        'run',
-        'dartograph',
+      final result = await runDartographProcess([
         'dead',
         '--format',
         'json',
@@ -19,7 +18,7 @@ void main() {
       // project:test/ 아래 노드는 index·cli 테스트의 의도된 fixture 입력이다 —
       // 선언이 없는 조건부 export 배럴 같은 파일 발견으로 종료 1이 올 수 있다.
       // 실제 계약은 아래의 "제품(findings from lib/·package:)이 없다"는 검증이다.
-      expect(result.exitCode, anyOf(0, 1), reason: result.stderr as String);
+      expect(result.exitCode, anyOf(0, 1), reason: processOutput(result));
       final document =
           jsonDecode(result.stdout as String) as Map<String, Object?>;
       final productFindings = (document['findings']! as List<Object?>)
@@ -61,7 +60,7 @@ const _productLibraryPrefix = 'package:dartograph/src/';
 
 /// `tool/module_layers.yaml`의 모듈 방향 규칙을 어기는 의존이 없는지 확인한다.
 Future<void> _expectDocumentedModuleDirection() async {
-  final result = await _runDartograph(const [
+  final result = await runDartographProcess(const [
     'rules',
     '--config',
     'tool/module_layers.yaml',
@@ -70,14 +69,14 @@ Future<void> _expectDocumentedModuleDirection() async {
     'json',
     '.',
   ]);
-  expect(result.exitCode, 0, reason: '${result.stdout}${result.stderr}');
+  expect(result.exitCode, 0, reason: processOutput(result));
   final document = _decodeObject(result.stdout as String);
   expect(document['violations'], isEmpty);
 }
 
 /// 파일 수준 순환 가운데 둘 이상의 제품 모듈에 걸친 것이 없는지 확인한다.
 Future<void> _expectNoCrossModuleLibraryCycle() async {
-  final result = await _runDartograph(const [
+  final result = await runDartographProcess(const [
     'cycles',
     '--level',
     'file',
@@ -85,19 +84,13 @@ Future<void> _expectNoCrossModuleLibraryCycle() async {
     'json',
     '.',
   ]);
-  expect(result.exitCode, 0, reason: result.stderr as String);
+  expect(result.exitCode, 0, reason: processOutput(result));
   final cycles = _decodeObject(result.stdout as String)['cycles']! as List;
   for (final cycle in cycles.cast<Map<String, Object?>>()) {
     final libraries = (cycle['component']! as List).cast<String>();
     final modules = _productModulesOf(libraries);
     expect(modules.length, lessThan(2), reason: '$libraries');
   }
-}
-
-/// 이 저장소의 dartograph CLI를 [arguments]로 실행한다.
-Future<ProcessResult> _runDartograph(List<String> arguments) {
-  final command = ['run', 'dartograph', ...arguments];
-  return Process.run(Platform.resolvedExecutable, command);
 }
 
 /// JSON 객체 문서를 디코드한다.

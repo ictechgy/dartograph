@@ -104,6 +104,27 @@ void main() {
         'h.test:8080',
       );
     });
+
+    test('a dio base with a query or fragment claims no joined path', () {
+      // dio는 `baseUrl + path`를 그대로 잇는다 — `…/v1?version=2/items`의 경로는
+      // `/v1`이고 `/items`는 query의 일부다.
+      for (final base in [
+        'https://a.example.test/v1?version=2',
+        'https://a.example.test/v1#top',
+      ]) {
+        final parsed = DioBase.parseLiteral(base);
+        expect(parsed?.swallowsPath, isTrue, reason: base);
+        final route = compose(const [
+          LiteralUrlPart('/items'),
+        ], DioJoin(parsed));
+        expect((route.dynamic, route.template), (true, null), reason: base);
+        expect(route.limitation, isNull, reason: base);
+      }
+      expect(
+        DioBase.parseLiteral('https://a.example.test/v1')?.swallowsPath,
+        isFalse,
+      );
+    });
   });
 
   group('uri string join', () {
@@ -117,20 +138,52 @@ void main() {
       expect(route.authority, isNull);
     });
 
-    test('a host without a path is the root template', () {
+    test('a value right after the scheme proves no path', () {
       final route = compose(const [
         LiteralUrlPart('https://'),
         ValueUrlPart(),
       ], const UriStringJoin());
-      expect((route.template, route.pathAnchor), ('/', 'base'));
+      expect((route.dynamic, route.template), (true, null));
+      expect(route.authority, isNull);
     });
 
-    test('a scheme value before // uses the authority rule', () {
+    test('a value right after a host-only literal proves no path', () {
+      // 값이 host의 나머지인지 `/users/42` 같은 경로인지 모른다.
+      final route = compose(const [
+        LiteralUrlPart('https://api.example.test'),
+        ValueUrlPart(),
+      ], const UriStringJoin());
+      expect((route.dynamic, route.template), (true, null));
+      expect(route.channelPrefix, isNull);
+      expect(route.authority, isNull);
+    });
+
+    test('a query right after a dynamic host proves no path', () {
+      final route = compose(const [
+        LiteralUrlPart('https://api.example.test'),
+        ValueUrlPart(),
+        LiteralUrlPart('?page=1'),
+      ], const UriStringJoin());
+      expect(route.dynamic, isTrue);
+    });
+
+    test('a value before // is neither a scheme nor a host', () {
+      // `https:`이면 `//` 뒤가 host이고 `https://host`이면 경로의 일부다.
       final route = compose(const [
         ValueUrlPart(),
         LiteralUrlPart('//user@api.example.test/x'),
       ], const UriStringJoin());
-      expect((route.template, route.authority), ('/x', 'api.example.test'));
+      expect((route.dynamic, route.template), (true, null));
+      expect(route.authority, isNull);
+      expect(route.limitation, isNull);
+    });
+
+    test('a Uri.https path starting with // stays a path', () {
+      final route = compose(const [
+        LiteralUrlPart('//cdn/path'),
+      ], const UriPathJoin());
+      expect(route.authority, isNull);
+      expect(route.template, isNot('/path'));
     });
 
     test('a leading value before a relative literal is ambiguous', () {

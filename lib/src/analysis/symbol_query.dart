@@ -70,6 +70,13 @@ final class SymbolQuerySession {
   List<DeadFinding> get deadDeclarations =>
       List.unmodifiable(_analysis.deadDeclarations);
 
+  /// 공유된 도달성 분석이 산출한 미도달 파일 발견의 불변 목록이다.
+  ///
+  /// `dead`는 선언과 파일 finding을 함께 baseline에 대조한다. query가 선언만
+  /// 대조하면 파일만 기록한 baseline이나 파일 ID 질의의 억제 상태가 `dead`와
+  /// 어긋난다.
+  List<DeadFinding> get deadFiles => List.unmodifiable(_analysis.deadFiles);
+
   /// 기존 단일 질의와 같은 문서 계약으로 한 요청을 처리한다.
   ///
   /// [depth]는 사용 관계(usedBy·dependsOn)를 따라가는 단계 수이며 최소 1이다.

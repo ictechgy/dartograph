@@ -1,5 +1,12 @@
 import 'dart:io';
 
+import 'atomic_write.dart';
+import 'config_source.dart';
+
+/// 캐시 payload 하나의 읽기 상한이다. 증분 사실 캐시와 같은 1 GiB다 — 큰
+/// 프로젝트의 그래프 payload는 수백 MiB에 이를 수 있다.
+const factCachePayloadLimit = 1024 * 1024 * 1024;
+
 /// 해석된 사실을 영속 저장하는 교체 가능한 캐시 경계다.
 ///
 /// 캐시 구현은 그래프 의미를 바꾸면 안 된다. 캐시가 없거나 꺼졌을 때 analyzer 작업만
@@ -24,24 +31,31 @@ final class FileFactCache implements FactCache {
   /// 분석 대상 밖의 OS 사용자 캐시에 만든 전용 디렉터리다.
   final Directory directory;
 
+  /// 캐시 항목을 읽는다. 없으면 null이다.
+  ///
+  /// 정규 파일만 [factCachePayloadLimit]까지 읽는다. 캐시 자리에 놓인 장치·FIFO나
+  /// 상한을 넘는 파일, UTF-8이 아닌 내용은 [FormatException]·
+  /// [FileSystemException]으로 실패하고, 호출자는 캐시 실패를 미스로 다룬다.
   @override
   Future<String?> read(String key) async {
     final file = _file(key);
-    if (!await file.exists()) return null;
-    return file.readAsString();
+    if (!await regularFileExists(file)) return null;
+    return readBoundedFile(
+      file,
+      factCachePayloadLimit,
+      tooLargeMessage: 'cache payload exceeds the size limit',
+    );
   }
 
+  /// [payload]를 무작위 이름의 배타적 임시 파일에 쓴 뒤 교체한다([AtomicWrite]).
+  ///
+  /// 고정된 `<키>.tmp.<pid>` 이름은 같은 프로세스의 동시 쓰기(MCP 세션)가 한 임시
+  /// 파일을 나눠 쓰게 하고, 그 자리에 미리 놓인 링크를 따라가 쓴다.
   @override
   Future<void> write(String key, String payload) async {
     final file = _file(key);
     await directory.create(recursive: true);
-    final temporary = File('${file.path}.tmp.$pid');
-    try {
-      await temporary.writeAsString(payload, flush: true);
-      await temporary.rename(file.path);
-    } finally {
-      if (await temporary.exists()) await temporary.delete();
-    }
+    await AtomicWrite.string(file, payload);
   }
 
   File _file(String key) {

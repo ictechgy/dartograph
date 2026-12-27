@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -170,20 +171,25 @@ Future<int> _dispatch(
   final ledger = _extractLedgerDirectory(arguments, stderrSink);
   if (ledger == null) return ExitStatus.usage.code;
   final failedItems = <String>[];
-  final code = await _dispatchCommand(
-    ledger.arguments,
-    stdoutSink,
-    stderrSink,
-    indexSource,
-    changedFilesSince,
-    now,
-    failedItems,
+  final parsedRoot = _ParsedRoot();
+  final code = await runZoned(
+    () => _dispatchCommand(
+      ledger.arguments,
+      stdoutSink,
+      stderrSink,
+      indexSource,
+      changedFilesSince,
+      now,
+      failedItems,
+    ),
+    zoneValues: {_parsedRootKey: parsedRoot},
   );
   final directory = ledger.directory;
   if (directory != null) {
     await _recordRun(
       directory,
       ledger.arguments,
+      parsedRoot.path,
       code,
       failedItems,
       now ?? DateTime.now,
@@ -570,6 +576,7 @@ _LedgerRequest? _extractLedgerDirectory(
 /// 추가하면 여기에도 더한다.
 const _ledgerSwitches = {
   'closed-app',
+  'include-tests',
   'incremental-user-cache',
   'no-verify',
   'report-override-only',
@@ -617,17 +624,25 @@ Map<String, String> _ledgerInputs(List<String> arguments) {
   return inputs;
 }
 
-/// 관측한 Git HEAD SHA다. 계산하지 못하면 null이다(추정값을 넣지 않는다).
+/// [packageRoot]에서 관측한 Git HEAD SHA다. 계산하지 못하면 null이다(추정값을
+/// 넣지 않는다).
 ///
-/// [AnalysisGit]을 지나 cwd 저장소 설정의 명령을 실행하지 않는다. 설정을 읽지
-/// 못하거나, 끌 수 없는 filter 드라이버 이름이 있거나, promisor 원격의 fetch를
-/// 끌 수 없는 git이어도 null이다.
-Future<String?> _observeCommit() async {
+/// 분석 대상 패키지 루트에서 읽는다 — 호출자의 cwd에서 읽으면 다른 디렉터리에서
+/// 실행한 기록에 엉뚱한 저장소의 HEAD가 남는다. [AnalysisGit]을 지나 그 저장소
+/// 설정의 명령을 실행하지 않는다. 설정을 읽지 못하거나, 끌 수 없는 filter 드라이버
+/// 이름이 있거나, promisor 원격의 fetch를 끌 수 없는 git이거나, git이 5초 안에
+/// 끝나지 않아도(자식은 종료시킨다) null이다.
+Future<String?> _observeCommit(String? packageRoot) async {
+  if (packageRoot == null) return null;
   try {
-    final result = await AnalysisGit.run(Directory.current.path, const [
-      'rev-parse',
-      'HEAD',
-    ]).timeout(const Duration(seconds: 5));
+    final result = await AnalysisGit.run(
+      packageRoot,
+      const ['rev-parse', 'HEAD'],
+      limits: const AnalysisGitLimits(
+        timeout: Duration(seconds: 5),
+        stdoutLimit: 4096,
+      ),
+    );
     if (result.exitCode != 0) return null;
     final value = latin1.decode(result.stdout).trim();
     return RegExp(r'^[0-9a-f]{7,64}$').hasMatch(value) ? value : null;
@@ -636,10 +651,84 @@ Future<String?> _observeCommit() async {
   }
 }
 
+/// 실행 중인 명령의 파서가 정한 패키지 루트를 원장 기록에 전하는 자리다.
+///
+/// 루트의 자리는 명령마다 다르고(`dead ROOT --format json`처럼 옵션 앞에 올 수
+/// 있다) 그 자리를 아는 것은 그 명령의 파서뿐이다. 파서가 [_noteParsedRoot]로
+/// 적고 [_dispatch]가 읽는다. zone 값이라 같은 프로세스에서 겹쳐 도는 실행
+/// (MCP 요청, 테스트)이 서로의 루트를 보지 않는다.
+final class _ParsedRoot {
+  String? path;
+}
+
+const _parsedRootKey = #_dartographParsedRoot;
+
+/// 명령의 파서가 패키지 루트 인자를 [root]로 정했음을 적는다.
+void _noteParsedRoot(String root) {
+  final slot = Zone.current[_parsedRootKey];
+  if (slot is _ParsedRoot) slot.path = root;
+}
+
+/// 원장 commit을 읽을 패키지 루트다. 정할 수 없으면 null이다.
+///
+/// 명령의 파서가 정한 루트([parsedRoot])가 먼저다. 파서가 루트에 닿기 전에 끝난
+/// 실행(사용법 오류)은 위치 인자를 본다 — 옵션의 값은 위치 인자가 아니라서
+/// `dead --format json`의 `json`이나 `--baseline <path>`의 경로를 루트로 삼지
+/// 않는다. 사용법 오류([exitCode] 64)로 끝난 실행은 위치 인자 수가 그 명령의
+/// 형식과 같을 때만 루트를 안다 — `affected lib`의 `lib`는 루트가 아니라 git ref
+/// 자리이고, `dead a b`는 파서가 마지막으로 본 인자가 루트라는 보장이 없다. 그
+/// 자리가 실제 디렉터리가 아니면 commit을 추정하지 않는다. `compare`는 루트가
+/// 둘이라 어느 한쪽의 HEAD를 실행의 commit으로 적지 않는다.
+String? _ledgerPackageRoot(
+  List<String> arguments,
+  String? parsedRoot,
+  int exitCode,
+) {
+  final command = arguments.firstOrNull;
+  if (command == null || command == 'compare') return null;
+  final positional = _positionalRoot(command, arguments.skip(1));
+  if (exitCode == ExitStatus.usage.code && positional == null) return null;
+  final candidate = parsedRoot ?? positional;
+  if (candidate == null || candidate.startsWith('-')) return null;
+  try {
+    return Directory(candidate).existsSync() ? candidate : null;
+  } on FileSystemException {
+    return null;
+  }
+}
+
+/// [command]의 위치 인자가 그 명령의 형식과 같은 수일 때 마지막 위치 인자
+/// (패키지 루트 자리)다. 옵션의 값은 [_ledgerInputs]와 같은 기준으로 가린다.
+String? _positionalRoot(String command, Iterable<String> rest) {
+  final arguments = rest.toList();
+  final positional = <String>[];
+  for (var index = 0; index < arguments.length; index++) {
+    final token = arguments[index];
+    if (!token.startsWith('-')) {
+      positional.add(token);
+    } else if (token.startsWith('--') &&
+        !token.contains('=') &&
+        !_ledgerSwitches.contains(token.substring(2)) &&
+        index + 1 < arguments.length &&
+        !arguments[index + 1].startsWith('-')) {
+      index++;
+    }
+  }
+  // 루트 앞에 위치 인자를 하나 더 받는 형식이다: `affected <git-ref> <root>`,
+  // `query <symbol> <root>`(`--batch`는 심볼 자리가 없다).
+  final expected = switch (command) {
+    'affected' => 2,
+    'query' => arguments.contains('--batch') ? 1 : 2,
+    _ => 1,
+  };
+  return positional.length == expected ? positional.last : null;
+}
+
 /// 실행 하나를 원장에 붙인다. 실패해도 분석 결과를 뒤집지 않는다.
 Future<void> _recordRun(
   String directory,
   List<String> arguments,
+  String? parsedRoot,
   int exitCode,
   List<String> failedItems,
   DateTime Function() now,
@@ -651,12 +740,21 @@ Future<void> _recordRun(
     toolVersion: toolVersion,
     command: command,
     exitCode: exitCode,
-    commit: await _observeCommit(),
+    commit: await _observeCommit(
+      _ledgerPackageRoot(arguments, parsedRoot, exitCode),
+    ),
     inputs: _ledgerInputs(arguments.skip(1).toList()),
     failedItems: List<String>.unmodifiable(failedItems),
   );
   try {
-    await ResultLedger(directory).append(entry);
+    final written = await ResultLedger(directory).append(entry);
+    if (written.failedItemsOmitted > 0) {
+      error.writeln(
+        'Ledger entry shortened: ${written.failedItemsOmitted} of '
+        '${failedItems.length} failed item ID(s) were left out to keep the '
+        'line within 1 MiB (failedItemsOmitted).',
+      );
+    }
   } on Object {
     // 경로를 반향하지 않는다.
     error.writeln(
@@ -756,6 +854,7 @@ Future<int> _runAffected(
   }
   final reference = positional[0];
   final rootPath = positional[1];
+  _noteParsedRoot(rootPath);
   try {
     // 인덱싱을 먼저 시도해 패키지 루트 부재를 Git 실패로 오귀인하지 않는다
     // (dead --since와 같은 순서).
@@ -916,6 +1015,7 @@ Future<int> _runImpact(
       failOn = value;
     } else if (!argument.startsWith('-') && rootPath == null) {
       rootPath = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -1014,6 +1114,9 @@ Future<int> _runImpact(
       changedSymbols: changedSymbols,
       maxDepth: depthOption,
       limit: limitOption,
+      packageRoots: [
+        for (final package in indexed.workspacePackages) package.path,
+      ],
     );
     failedItems.addAll([for (final item in report.impacted) item.id]);
     if (limitOption != null && report.truncatedImpacted > 0) {
@@ -1309,6 +1412,7 @@ Future<int> _runCycles(
       explainId = arguments[index];
     } else if (!argument.startsWith('-') && root == null) {
       root = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -1413,6 +1517,7 @@ Future<int> _runRules(
       explainId = arguments[index];
     } else if (!argument.startsWith('-') && root == null) {
       root = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -1519,6 +1624,7 @@ Future<int> _runMetrics(
       formatName = arguments[index];
     } else if (!argument.startsWith('-') && root == null) {
       root = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -1757,6 +1863,7 @@ Future<int> _runQuery(
           (positional.length == 5 && positional[2] == '--baseline'))) {
     batchPath = positional[1];
     rootPath = positional.last;
+    _noteParsedRoot(rootPath);
     if (rootPath.startsWith('-')) {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -1794,6 +1901,7 @@ Future<int> _runQuery(
       !positional[1].startsWith('-')) {
     requests = [positional[0]];
     rootPath = positional[1];
+    _noteParsedRoot(rootPath);
   } else if (positional.length == 4 &&
       positional[1] == '--baseline' &&
       !positional[2].startsWith('-') &&
@@ -1801,6 +1909,7 @@ Future<int> _runQuery(
     requests = [positional[0]];
     baselinePath = positional[2];
     rootPath = positional[3];
+    _noteParsedRoot(rootPath);
   } else {
     error.write(_help);
     return ExitStatus.usage.code;
@@ -1816,7 +1925,8 @@ Future<int> _runQuery(
     final suppressedIds = <String>{};
     if (baselinePath != null) {
       final baseline = await _readBaseline(File(baselinePath));
-      final findings = session.deadDeclarations;
+      // dead와 같은 finding 집합(선언 + 파일)에서 억제 여부를 정한다.
+      final findings = [...session.deadDeclarations, ...session.deadFiles];
       final remaining = baseline
           .filter(findings)
           .findings
@@ -2103,6 +2213,13 @@ Future<int> _installClaudeSetup(
       force: force,
     );
 
+    // 어느 파일도 쓰기 전에 확인해 부분 설치를 피한다.
+    _refuseLinkedConfigs({
+      settings: mergedSettings,
+      mcpConfig: mergedMcp,
+      guide: mergedGuide,
+    }, force: force);
+
     await Directory(script.parent.path).create(recursive: true);
     AtomicWrite.stringSync(script, agentHookScript);
     if (!Platform.isWindows) {
@@ -2131,6 +2248,8 @@ Future<int> _installClaudeSetup(
       output.writeln('Added the dartograph block to ${guide.path}.');
     }
     return ExitStatus.success.code;
+  } on _LinkedConfigException catch (refused) {
+    return _reportLinkedConfig(error, refused);
   } on FormatException catch (exception) {
     error.writeln('Setup failed: ${exception.message}');
     return ExitStatus.failure.code;
@@ -2168,10 +2287,13 @@ Future<int> _installMcpJsonSetup(
       output.writeln('${file.path} already registers dartograph mcp.');
       return ExitStatus.success.code;
     }
+    _refuseLinkedConfigs({file: merged}, force: force);
     await file.parent.create(recursive: true);
     AtomicWrite.stringSync(file, merged);
     output.writeln('Registered the MCP server in ${file.path}.');
     return ExitStatus.success.code;
+  } on _LinkedConfigException catch (refused) {
+    return _reportLinkedConfig(error, refused);
   } on FormatException catch (exception) {
     error.writeln('Setup failed: ${exception.message}');
     return ExitStatus.failure.code;
@@ -2197,10 +2319,13 @@ Future<int> _installOpenCodeSetup(
       output.writeln('${file.path} already registers dartograph mcp.');
       return ExitStatus.success.code;
     }
+    _refuseLinkedConfigs({file: merged}, force: force);
     await file.parent.create(recursive: true);
     AtomicWrite.stringSync(file, merged);
     output.writeln('Registered the MCP server in ${file.path}.');
     return ExitStatus.success.code;
+  } on _LinkedConfigException catch (refused) {
+    return _reportLinkedConfig(error, refused);
   } on FormatException catch (exception) {
     error.writeln('Setup failed: ${exception.message}');
     return ExitStatus.failure.code;
@@ -2226,10 +2351,13 @@ Future<int> _installCodexSetup(
       output.writeln('${file.path} already registers dartograph mcp.');
       return ExitStatus.success.code;
     }
+    _refuseLinkedConfigs({file: merged}, force: force);
     await file.parent.create(recursive: true);
     AtomicWrite.stringSync(file, merged);
     output.writeln('Registered the MCP server in ${file.path}.');
     return ExitStatus.success.code;
+  } on _LinkedConfigException catch (refused) {
+    return _reportLinkedConfig(error, refused);
   } on FormatException catch (exception) {
     error.writeln('Setup failed: ${exception.message}');
     return ExitStatus.failure.code;
@@ -2250,24 +2378,13 @@ Future<int> _uninstallClaudeSetup(
   final mcpConfig = File(p.join(root, '.mcp.json'));
   try {
     var removed = false;
-    if (await settings.exists()) {
-      final remaining = removeClaudeSettingsHook(await settings.readAsString());
-      if (remaining != null) {
-        AtomicWrite.stringSync(settings, remaining);
-        output.writeln('Removed the dartograph hook from ${settings.path}.');
-        removed = true;
-      }
-    }
-    if (await mcpConfig.exists()) {
-      final remaining = removeMcpServerEntry(await mcpConfig.readAsString());
-      if (remaining != null) {
-        AtomicWrite.stringSync(mcpConfig, remaining);
-        output.writeln(
-          'Removed the dartograph MCP server from ${mcpConfig.path}.',
-        );
-        removed = true;
-      }
-    }
+    // 어느 파일도 쓰기 전에 제거 결과를 모두 계산하고 링크 대상을 거부한다.
+    final remainingSettings = await settings.exists()
+        ? removeClaudeSettingsHook(await settings.readAsString())
+        : null;
+    final remainingMcp = await mcpConfig.exists()
+        ? removeMcpServerEntry(await mcpConfig.readAsString())
+        : null;
     // 설치가 고른 파일과 무관하게 양쪽 후보를 검사한다 — 블록이 어느 쪽에
     // 들어갔어도 되돌린다. 설치와 같은 규칙으로 어느 파일도 쓰기 전에 두
     // 파일의 제거 결과를 모두 계산해 부분 uninstall을 피한다.
@@ -2285,6 +2402,28 @@ Future<int> _uninstallClaudeSetup(
       if (remaining != null) {
         guideWrites[guide] = (original: original, remaining: remaining);
       }
+    }
+    _refuseLinkedConfigs(
+      {
+        settings: remainingSettings,
+        mcpConfig: remainingMcp,
+        for (final entry in guideWrites.entries)
+          entry.key: entry.value.remaining,
+      },
+      force: false,
+      replaceable: false,
+    );
+    if (remainingSettings != null) {
+      AtomicWrite.stringSync(settings, remainingSettings);
+      output.writeln('Removed the dartograph hook from ${settings.path}.');
+      removed = true;
+    }
+    if (remainingMcp != null) {
+      AtomicWrite.stringSync(mcpConfig, remainingMcp);
+      output.writeln(
+        'Removed the dartograph MCP server from ${mcpConfig.path}.',
+      );
+      removed = true;
     }
     for (final entry in guideWrites.entries) {
       final guide = entry.key;
@@ -2314,6 +2453,8 @@ Future<int> _uninstallClaudeSetup(
       output.writeln('Nothing to uninstall for Claude Code in $root.');
     }
     return ExitStatus.success.code;
+  } on _LinkedConfigException catch (refused) {
+    return _reportLinkedConfig(error, refused);
   } on FormatException catch (exception) {
     error.writeln('Setup failed: ${exception.message}');
     return ExitStatus.failure.code;
@@ -2339,9 +2480,12 @@ Future<int> _uninstallMcpJsonSetup(
       output.writeln('${file.path} does not register dartograph mcp.');
       return ExitStatus.success.code;
     }
+    _refuseLinkedConfigs({file: remaining}, force: false, replaceable: false);
     AtomicWrite.stringSync(file, remaining);
     output.writeln('Removed the dartograph MCP server from ${file.path}.');
     return ExitStatus.success.code;
+  } on _LinkedConfigException catch (refused) {
+    return _reportLinkedConfig(error, refused);
   } on FormatException catch (exception) {
     error.writeln('Setup failed: ${exception.message}');
     return ExitStatus.failure.code;
@@ -2367,9 +2511,12 @@ Future<int> _uninstallOpenCodeSetup(
       output.writeln('${file.path} does not register dartograph mcp.');
       return ExitStatus.success.code;
     }
+    _refuseLinkedConfigs({file: remaining}, force: false, replaceable: false);
     AtomicWrite.stringSync(file, remaining);
     output.writeln('Removed the dartograph MCP server from ${file.path}.');
     return ExitStatus.success.code;
+  } on _LinkedConfigException catch (refused) {
+    return _reportLinkedConfig(error, refused);
   } on FormatException catch (exception) {
     error.writeln('Setup failed: ${exception.message}');
     return ExitStatus.failure.code;
@@ -2392,6 +2539,7 @@ Future<int> _uninstallCodexSetup(StringSink output, StringSink error) async {
       output.writeln('${file.path} does not register dartograph mcp.');
       return ExitStatus.success.code;
     }
+    _refuseLinkedConfigs({file: remaining}, force: false, replaceable: false);
     if (remaining.trim().isEmpty) {
       await file.delete();
       output.writeln(
@@ -2402,10 +2550,54 @@ Future<int> _uninstallCodexSetup(StringSink output, StringSink error) async {
       output.writeln('Removed the dartograph MCP server from ${file.path}.');
     }
     return ExitStatus.success.code;
+  } on _LinkedConfigException catch (refused) {
+    return _reportLinkedConfig(error, refused);
   } on FileSystemException {
     error.writeln('Setup failed: check the destination permissions.');
     return ExitStatus.failure.code;
   }
+}
+
+/// 병합 대상 설정 파일이 심볼릭 링크라 교체를 거부했다.
+final class _LinkedConfigException implements Exception {
+  const _LinkedConfigException(this.path, {required this.replaceable});
+
+  /// 링크인 설정 파일의 경로다(사용자가 준 루트 아래이거나 Codex 설정 경로다).
+  final String path;
+
+  /// `--force`로 링크를 교체할 수 있는 실행(`--install`)인지다.
+  final bool replaceable;
+}
+
+/// 쓸 내용이 있는 [writes]의 대상 가운데 심볼릭 링크가 있으면 거부한다.
+///
+/// 원자적 교체는 링크를 따라가지 않고 링크 자체를 일반 파일로 바꾼다. dotfiles
+/// 저장소로 링크해 둔 `.mcp.json`·`config.toml`이면 원본은 그대로 남고 둘이
+/// 조용히 갈라진다. `--install --force`만 그 교체를 한다. `--uninstall`에는
+/// `--force`가 없어 [replaceable]을 false로 준다.
+void _refuseLinkedConfigs(
+  Map<File, String?> writes, {
+  required bool force,
+  bool replaceable = true,
+}) {
+  if (force) return;
+  for (final entry in writes.entries) {
+    if (entry.value == null) continue;
+    final type = FileSystemEntity.typeSync(entry.key.path, followLinks: false);
+    if (type == FileSystemEntityType.link) {
+      throw _LinkedConfigException(entry.key.path, replaceable: replaceable);
+    }
+  }
+}
+
+int _reportLinkedConfig(StringSink error, _LinkedConfigException refused) {
+  error.writeln(
+    'Setup failed: ${refused.path} is a symbolic link. Replacing it would '
+    'leave the file it points to unchanged. Edit the link target instead'
+    '${refused.replaceable ? ', or pass --force to replace the link with a '
+              'regular file' : ''}.',
+  );
+  return ExitStatus.usage.code;
 }
 
 Future<int> _runInit(
@@ -2424,6 +2616,7 @@ Future<int> _runInit(
       force = true;
     } else if (!argument.startsWith('-') && rootPath == null) {
       rootPath = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -2864,6 +3057,7 @@ Future<int> _runDead(
       closedApp = true;
     } else if (!argument.startsWith('-') && rootPath == null) {
       rootPath = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -2962,6 +3156,9 @@ Future<int> _runDead(
         snapshot,
         roots: roots,
         limitations: limitations,
+        packageRoots: [
+          for (final package in indexed.workspacePackages) package.path,
+        ],
       );
     } else if (reportRedundantPublic) {
       findings = analyzer.redundantPublicDeclarations(
@@ -3128,6 +3325,7 @@ Future<int> _runDeps(
       }
     } else if (!argument.startsWith('-') && rootPath == null) {
       rootPath = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -3410,6 +3608,7 @@ Future<int> _runDup(
       minTokens = value;
     } else if (!argument.startsWith('-') && rootPath == null) {
       rootPath = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -3508,6 +3707,7 @@ Future<int> _runBaseline(
     error.write(_help);
     return ExitStatus.usage.code;
   }
+  _noteParsedRoot(tail.first);
   try {
     final indexed = await indexPackage(tail.first);
     final limitations = _limitations(indexed);
@@ -3640,6 +3840,7 @@ Future<int> _runGraph(
     error.write(_help);
     return ExitStatus.usage.code;
   }
+  _noteParsedRoot(positional[2]);
   final format = positional[1];
   if (!const {'dot', 'json', 'mermaid', 'html', 'anon'}.contains(format)) {
     error.writeln(
@@ -3854,6 +4055,7 @@ Future<int> _runRuntime(
       entrypoint = arguments[index];
     } else if (!argument.startsWith('-') && rootPath == null) {
       rootPath = argument;
+      _noteParsedRoot(argument);
     } else {
       error.write(_help);
       return ExitStatus.usage.code;
@@ -4013,6 +4215,18 @@ int _reportChangedFilesFailure(
           'promisor remote (a partial clone), and git older than 2.45 cannot '
           'be told not to fetch missing objects from it, which runs commands '
           "from the remote's settings. Use git 2.45 or newer.",
+    ChangedFilesException(
+      refusal: AnalysisGitRefusal.timedOut ||
+          AnalysisGitRefusal.outputLimitExceeded,
+    ) =>
+      'Changed files could not be computed: git did not finish within the '
+          'time or output limit, so dartograph stopped it. Check that the '
+          'repository (index lock, included configuration files, file system) '
+          'responds, then retry.',
+    ChangedFilesException(refusal: AnalysisGitRefusal.outputUnreadable) =>
+      'Changed files could not be computed: reading the output of git '
+          'failed, so dartograph stopped it and discarded the partial result. '
+          'Retry.',
     ChangedFilesException(partialClone: true) =>
       'Changed files could not be computed. In a partial clone, dartograph '
           'does not let git fetch missing objects from the promisor remote; '
@@ -4391,8 +4605,8 @@ constructor is named "new". symbol.usr is the enclosing declaration's
 dartograph id, the same id space as impact on the same <package-root>.
 Unproven paths, verbs and identities stay dynamic facts or limitations
 (route-call-coverage, ambiguous-base-join, url-rewrite-interceptors,
-http-wrapper-unresolved, http-wrapper-undeclared, generated-client-unscanned,
-missing-route-usrs). Test sources (test/, integration_test/) are excluded
+route-value-budget, http-wrapper-unresolved, http-wrapper-undeclared,
+generated-client-unscanned, missing-route-usrs). Test sources (test/, integration_test/) are excluded
 unless --include-tests marks those facts testSource. Literal URLs lose
 userinfo, query and fragment, and high-entropy or webhook segments are masked.
 

@@ -84,11 +84,42 @@ void main() {
         {...HostileGitSetting.values}
           ..remove(HostileGitSetting.dottedDriverName),
       );
+      // 원장 commit은 분석 대상 패키지 루트의 HEAD다. 인덱싱 없이 usage(64)로
+      // 끝나는 실행으로 본다.
+      final run = await _run([
+        'runtime',
+        '--record',
+        ledgerDirectory,
+        '--format=json',
+        repository.root,
+      ]);
+
+      expect(run.status, 64, reason: run.error);
+      final entry =
+          jsonDecode(
+                File(
+                  p.join(ledgerDirectory, 'ledger.jsonl'),
+                ).readAsStringSync(),
+              )
+              as Map<String, Object?>;
+      expect(entry['commit'], repository.head);
+      expect(repository.commandRan, isFalse);
+    },
+    skip: Platform.isWindows ? 'the fixture plants POSIX sh scripts' : false,
+  );
+
+  test(
+    '--record reads the commit of the package root, not of the cwd',
+    () async {
+      final repository = await createHostileRepository(
+        Directory(p.join(workspace.path, 'elsewhere'))..createSync(),
+        HostileGitSetting.committedAttributes,
+      );
+      // 패키지 루트(root)는 git 저장소가 아니고 cwd만 저장소다. cwd의 HEAD를
+      // 이 실행의 commit으로 적으면 `history --commit`이 엉뚱한 실행을 고른다.
       final previous = Directory.current;
       final ({int status, String output, String error}) run;
       try {
-        // 원장 commit은 cwd의 HEAD다. cwd는 프로세스 전역이라 다른 테스트 파일과
-        // 경합하므로 인덱싱 없이 usage(64)로 끝나는 실행 한 번만 감싼다.
         Directory.current = repository.root;
         run = await _run([
           'runtime',
@@ -109,7 +140,60 @@ void main() {
                 ).readAsStringSync(),
               )
               as Map<String, Object?>;
-      expect(entry['commit'], repository.head);
+      expect(entry['commit'], isNull);
+    },
+    skip: Platform.isWindows ? 'the fixture plants POSIX sh scripts' : false,
+  );
+
+  test(
+    '--record reads the commit of the package root wherever the root is written',
+    () async {
+      final repository = await createHostileRepository(
+        Directory(p.join(workspace.path, 'ordered'))..createSync(),
+        HostileGitSetting.committedAttributes,
+      );
+      final baseline = Directory(p.join(repository.root, 'baselines'))
+        ..createSync();
+      for (final arguments in [
+        // 루트 뒤에 옵션과 그 값이 온다 — 마지막 토큰은 루트가 아니다.
+        ['dead', repository.root, '--format', 'json'],
+        ['deps', repository.root, '--format', 'json'],
+        ['cycles', repository.root, '--strict'],
+        // 파서가 루트에 닿기 전에 끝난다(사용법 오류). 옵션의 값인 디렉터리는
+        // 루트가 아니다.
+        ['dead', '--bogus', '--baseline', baseline.path],
+        // 위치 인자 수가 형식과 같으면 사용법 오류여도 루트 자리를 안다.
+        ['affected', 'HEAD', repository.root, '--format', 'bogus'],
+        // 루트가 빠졌다 — 남은 위치 인자는 git ref·심볼 자리다. 그 이름의
+        // 디렉터리가 있어도 루트로 삼지 않는다.
+        ['affected', baseline.path],
+        ['query', repository.root],
+        ['dead', baseline.path, repository.root],
+      ]) {
+        await _run([
+          arguments.first,
+          ...arguments.skip(1),
+          '--record',
+          ledgerDirectory,
+        ]);
+      }
+
+      final lines = File(
+        p.join(ledgerDirectory, 'ledger.jsonl'),
+      ).readAsLinesSync();
+      expect(
+        [for (final line in lines) (jsonDecode(line) as Map)['commit']],
+        [
+          repository.head,
+          repository.head,
+          repository.head,
+          null,
+          repository.head,
+          null,
+          null,
+          null,
+        ],
+      );
       expect(repository.commandRan, isFalse);
     },
     skip: Platform.isWindows ? 'the fixture plants POSIX sh scripts' : false,
@@ -188,6 +272,7 @@ void main() {
       ['cycles', '--strict', root.path],
       ['dead', '--format', 'json', '--workspace', root.path],
       ['query', 'Service', '--with-source', root.path],
+      ['metrics', '--include-tests', root.path],
     ]) {
       await _run([
         arguments.first,
@@ -210,6 +295,7 @@ void main() {
         {'incremental': cache, 'strict': 'true'},
         {'format': 'json', 'incremental': cache, 'workspace': 'true'},
         {'incremental': cache, 'with-source': 'true'},
+        {'include-tests': 'true', 'incremental': cache},
       ],
     );
 

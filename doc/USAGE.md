@@ -179,7 +179,12 @@ pub이 넣는데 분석하지 않는 것은 이름을 대거나 세고 조용히
 있어 **키만** 남긴다. CLI가 받지 않는 `--key=value` 형식으로 실패한 실행도 인라인
 값은 남기지 않고 플래그 이름만 기록한다(`--env=`·`--dart-define=`은 KEY만). 값을
 받지 않는 스위치는 `true`로 기록한다. 파일은 append-only다 — 기존 줄을 다시 쓰거나
-지우지 않는다.
+지우지 않는다. `HEAD`는 명령이 분석한 패키지 루트에서 읽는다 — 루트를 옵션 앞에 써도
+(`dead ROOT --format json --record L`) 같다. 사용법 오류(종료 64)로 끝난 실행은 위치 인자
+수가 그 명령의 형식과 같을 때만 루트를 안다(`affected lib`의 `lib`는 git ref 자리라 `HEAD`를
+적지 않는다). 한 줄은 1 MiB까지다. 문제 식별자가 그보다
+많으면 앞부분만 싣고 뺀 수를 `failedItemsOmitted`에 적으며 stderr에 한 줄로 알린다
+(`history` text는 `failed-omitted=N`). 식별자를 모두 빼도 넘는 항목은 쓰지 않는다.
 
 `history --ledger <dir> [--commit <sha>] [--format text|json]`가 원장을 읽어
 되돌려준다. `--commit`은 그 SHA의 실행만 고른다. 쓰기가 중단돼 마지막 줄이 잘리면
@@ -316,12 +321,15 @@ Git 조회는 저장소 설정의 명령(filter·fsmonitor·훅, 서브모듈 �
 실행 파일)을 분석할 때 쓴다 — 앱에는 외부 소비자가 없으므로 `main`에서 도달하지
 못하는 공개 선언도 finding으로 보고된다. 진입점·테스트·annotation·`entry_points`
 설정·build_runner·JS/FFI 외부 바인딩·억제 마커 등 나머지 보존 근거는 그대로다.
-보고서는 `closed-app-analysis` limitation으로 이 모드를 명시한다. 외부에 게시되는
+보고서는 `closed-app:` limitation으로 이 모드를 명시한다. 외부에 게시되는
 패키지에 쓰면 공개 API가 소비자 없이 dead로 보고되므로 **게시 라이브러리에는 쓰지
 않는다**. `--report-redundant-public`(이미 공개 선언만을 다른 질문으로 다룸)과의
 결합은 usage(64)다. `baseline --write <file> --closed-app`은 같은 루트 의미로
-finding을 기록하므로 `dead --closed-app --baseline <file>`과 짝이 된다 — 모드를
-다르게 한 baseline은 finding 지문이 어긋나 억제가 적용되지 않는다.
+finding을 기록하므로 `dead --closed-app --baseline <file>`과 짝이 된다. baseline은
+finding의 ID와 종류로 맞추므로 모드를 다르게 한 baseline도 두 모드에 공통인 finding은
+억제한다. `--closed-app`에서만 나오는 finding은 일반 baseline에 없어 새 finding으로
+보고된다. `dartograph.yaml`·analyzer 플러그인·builder factory의 보존은 공개 API 보존보다
+먼저 적용되어 이 모드에서도 남는다.
 
 분석 대상은 패키지 루트의 표준 소스 디렉터리(`lib`·`bin`·`example`·`integration_test`·
 `test`)이고 `main` 진입점은 `lib`·`bin`·`example`에서만 보존한다. 그래서 `web/main.dart`
@@ -454,6 +462,48 @@ finding으로 보고한다. 구조적 일치일 뿐 의미적 동등성은 검�
 보존하고, `channelPrefix`는 AST가 증명한 decoded 비어 있지 않은 문자열 interpolation
 선행 literal일 때만 후보 근거로 낸다. prefix는 완전한 runtime 주소·instance identity의
 증명이 아니며, 이 경로는 0.9.0에 새로 추가되었다.
+채널 변수의 값은 호출 지점까지의 모든 경로에서 같을 때만 믿는다(MethodChannel과 보조
+채널 공통). `if`/`else`·`?:`·`switch`의 가지가 다른 값을 쓰면, 루프 본문이 그 변수를
+다시 쓰면, `try` 본문이 쓴 뒤 catch 뒤에서 읽으면, 패턴 대입(`(ch, _) = …`)이나
+`for (ch in …)`이 쓰면 그 수신자는 `unresolved-receiver-invocations`다. 클로저·지역 함수가
+다시 쓰는 바깥 변수, 다시 대입되는 변수를 클로저 안에서 읽는 호출도 같다(그 함수가 언제
+불리는지 모른다). 다시 대입되는 mutable 최상위 변수·필드는 초기값을 믿지 않고, 메서드
+안의 `this.ch = …`는 그 메서드 안에서만 값이다. 초기식 없는 필드는 선언 안의 쓰기가
+채널 생성식 하나뿐일 때(`late final ch;` + 생성자의 대입, 생성자 초기자) 그 값으로 읽는다.
+그 생성식의 인자가 선언 안의 매개변수·지역 변수와 같은 이름을 쓰면 읽지 않는다
+(`C(String name) : ch = MethodChannel(name)`의 `name`은 최상위 상수가 아니다). `try` 뒤에는
+본문과 모든 catch 절이 같은 값을 남길 때만 값을 믿고, `switch` 식의 arm·collection `if`·
+`&&`·`||`·`??`의 오른쪽은 실행되지 않을 수 있는 경로로, `for`의 갱신식은 본문 뒤로 본다.
+`finally`의 대입은 `try`가 쓴 값을 덮고, `catch`는 `try`가 대입한 어느 값이든 볼 수 있다.
+`when` guard의 대입은 다음 arm을 볼 때 이미 실행된 것으로, `continue`는 본문 나머지를 건너뛴
+값으로 `for`의 갱신식·`do`의 조건에 닿는 것으로, 라벨 붙은 블록이나 `switch` arm 중간의
+`break`는 그 뒤의 대입을 건너뛰는 것으로 본다. case가 없는 `switch`는 건너뛴다.
+`when` guard가 부른 호출·`await`의 효과도 다음 arm에 닿는다. 라벨 붙은 case가 있는 `switch`
+문은 루프처럼 읽는다(`continue 라벨`이 다른 case가 쓴 값을 들고 그 case로 들어간다). `?.` 뒤의
+인자와 `??=`의 우변은 평가되지 않을 수 있는 것으로 본다. `?.`는 뒤따르는 선택자 사슬 전체를
+건너뛴다 — `x?.next()(ch = …)`의 인자와 `!` 뒤 호출의 인자도 평가되지 않을 수 있다.
+`continue 라벨`은 그 case의 패턴과 guard를 거치지 않고 본문으로 들어가므로, 라벨 붙은 case의
+본문은 guard가 대입한 값을 믿지 않고 시작한다. 여러 case가 나눠 쓰는 본문(`case 1 when a:
+case 2 when b:`)도 같다.
+`case` 본문은 저마다 스코프가 있다 — 한 case에서 선언한 상수·변수(`case 1: const name =
+'inner';`)는 다른 case와 `switch` 뒤에서 보이지 않고, `continue 라벨`로 건너간 case에서도
+`name`은 바깥 선언이다. case 사이로 넘어가는 것은 `switch` 밖에서 선언한 변수의 쓰기뿐이다.
+`if`·루프의 본문 전체인 선언문(`if (flag) const name = 'inner';`)도 그 문장만의 스코프다.
+null-aware 키를 쓴 map 항목(`{?key: value}`)은 키가 null이면 값 식을 계산하지 않으므로 그
+안의 대입은 실행되지 않았을 수 있는 것으로 본다(`{key: ?value}`와 list·set의 `?식`은 늘
+계산한다).
+메서드가 필드·최상위 변수에 대입한 값은 호출·`await` 뒤에 믿지 않는다(`ch = a; update();
+ch.invokeMethod(…)` — `update()`가 다시 대입할 수 있다). 그 호출이 루프 본문의 뒤쪽에 있으면
+다음 반복의 앞쪽에도 닿는다. 선언에서 고정된 값, 지역 변수, 채널로 확인된 수신자의 호출은
+그대로다. `this..ch = …`는 `this.ch = …`와 같은 필드 쓰기이고, 다른 수신 객체를 거친
+쓰기(`other.ch = …`)는 같은 객체일 수 있어 그 이름의 필드 값을 믿지 않는다. 감싸는 클래스가
+직접 선언한 getter·메서드 이름은 최상위 상수를 가린다(`String get name`이 있는 클래스의
+`MethodChannel(name)`은 그 getter다). extension type의 표현 필드(`extension type C(String
+name)`)와 머리 생성자의 매개변수도 그렇다. 물려받은 멤버는 Dart의 이름 찾기대로 가리지 않는다.
+다른 수신 객체를 거친 필드 쓰기는 루프가 되돌아오는 자리와 `finally`가 끝나는 자리에서도
+세고, `yield`는 `await`처럼 다른 코드가 돌게 한다. 호출로 보는 것은 메서드·함수 호출, 객체
+생성, `await`, `yield`다 — getter·setter·연산자가 필드를 다시 쓰는 경우는 보지 못한다.
+구문 스캔이라 다른 파일에서 그 필드를 쓰거나 하위 타입이 재정의하는 경우는 보지 못한다.
 `bridges --events`는 같은 opt-in 형태로 EventChannel `receiveBroadcastStream`
 호출만 bridge-facts v2(`transport: event-channel`, `kind: stream-listen`)로 낸다.
 정적으로 식별한 호출을 반환 스트림의 소비 여부와 무관하게 `stream-listen`으로
@@ -512,7 +562,31 @@ SQL 텍스트의 같은 문장 CTE 이름, `EXTRACT(YEAR FROM d)` 같은 함수 
 `IS [NOT] DISTINCT FROM`의 피연산자는 관계가 아니므로 사실로 내지 않는다(persistence
 생산자 공통 규칙 — [GRAPH-EXCHANGE.md](GRAPH-EXCHANGE.md#persistence-문서-schema)).
 수신자 타입은 해석하지 않는다(구문 스캔). import 게이트 안에서 sqflite와 같은 모양의
-다른 API 호출(예: `Map.update('users', fn)`)은 관계로 읽힐 수 있다. 비리터럴 SQL·테이블
+다른 API 호출(예: `Map.update('users', fn)`)은 관계로 읽힐 수 있다. 이름으로 넘긴 SQL·테이블
+인자는 사용 지점의 어휘 범위에서 가장 가까운 같은 파일 선언이 `const`·`final` 문자열
+리터럴 변수일 때만 그 값으로 읽는다 — 매개변수·catch 변수·패턴 변수·루프 변수·getter·
+메서드가 그 이름을 가리거나, 다른 클래스의 필드·다른 함수의 지역 상수뿐이면 동적이다.
+인스턴스 필드는 스캔한 소스의 하위 타입이 그 이름을 바꿀 수 없을 때만 값이다 — `class B
+extends A`가 `table`을 재정의하면 물려받은 `A.run`의 `table`은 `B.table`이라 동적이다
+(하위 타입은 파일을 넘어 찾고 mixin·클래스 별칭·typedef를 거친다. 타입 선언은 이름만이
+아니라 선언한 라이브러리로 가린다 — `class A extends base.A`의 두 `A`는 다른 타입이고,
+이름만 같은 무관한 두 선언은 서로의 필드를 동적으로 만들지 않는다. 상위 타입 참조는 그
+파일의 import·export·part를 따라 선언 하나로 풀고, 풀지 못한 참조(다른 패키지, 조건부
+import)는 그 이름의 프로젝트 선언 어느 것의 하위 타입일 수도 있다고 본다. 프로젝트 밖
+mixin을 섞은 하위 타입, 한 라이브러리에 같은 이름의 선언이 둘인 타입도 동적이다. mixin은
+참조가 프로젝트의
+선언으로 풀릴 때만 그 선언으로 본다 — 같은 라이브러리가 선언했거나, 같은 import 접두사 아래
+import한 프로젝트 파일(상대 경로·`package:<자기 패키지>/`)이 선언·재수출하는 경우다.
+`with ext.External`, `typedef Renamed = ext.External` 뒤의 `with Renamed`, 다른 패키지나
+import하지 않은 프로젝트 파일만 내는 이름, 조건부 import는 프로젝트 밖 mixin으로 본다.
+따지는 것은 mixin의 이름이 아니라 적용한 자리다 — 하위 타입이 적용한 mixin은 필드를 선언한
+타입이 같은 이름의 상위 타입·mixin을 이미 두고 있어도 필드 위에 놓인다(`class B extends A
+with ext.External`). 상위 타입도 참조가 프로젝트의 선언으로 풀릴 때만 그 선언으로 센다 —
+`class A extends ext.B`의 `ext.B`는 `A`를 확장하는 로컬 `B`와 다른 타입이다.
+스캔하지 않은 패키지의 하위 타입은 보지 못한다). `static` 필드와 최상위·지역 상수는 가상이 아니다. 순서는 Dart의
+이름 찾기와 같아, 멤버를 물려받기만 한 클래스에서는 같은 파일의 최상위 선언이 먼저 잡힌다.
+컬럼 이름(`method`)은 escape하지 않고 쓴 그대로 낸다.
+비리터럴 SQL·테이블
 인자·미해석 SQL 피연산자는 원문 요약을 channel로 한 `dynamic: true` 사실로 남기고
 `dynamic-relation-names`로 센다 — isthmus는 동적 사실을 직접 세어 "선언됐지만 안 쓰는
 관계" 판정을 `-unverified`로 낮춘다. Isar·Hive·ObjectBox·Realm·sembast·Firestore
@@ -649,6 +723,13 @@ dartograph impact --before ../change-before --format json .
 신선도를 주장하지 않고, 실제 Dart·설정 내용을 비교해 수정·삭제·추가 파일을 찾는다.
 이름 변경은 삭제/추가로 유지한다. 파일 전체 선언을 씨앗으로 쓰므로 변경 줄보다 넓다.
 설정 파일 변경은 목록과 미귀속 한계에 남기며 런타임 전파를 발명하지 않는다.
+가리키는 곳만 바뀐 경로(심볼릭 링크, `package_config.json`이 패키지 루트나 라이브러리
+디렉터리로 쓰는 링크)도 `seedReason: changed-link-target`으로 목록에 싣는다 — 내용이 바뀐
+파일이 없어도 import가 묶이는 선언이 달라진다. 분석하는 패키지 자신의 `packageUri`가 거치는
+링크(`lib/src/.generated`)와 `.dart_tool/` 안의 패키지 루트 링크(`dep: {path:
+.dart_tool/dep}`)도 같다 — 비교에서 빼는 것은 생성된 설정 파일의 바이트뿐이다.
+분석 루트 밖 로컬 의존의 파일이나 링크 대상이 두 시점에서 다르면
+목록에 실을 경로가 없어 `external-inputs-not-compared:` 한계로 알린다.
 
 JSON `mode: before-current`의 `historical`과 `current`는 각 그래프에서 따로 탐색한
 기존 impact 문서다. 서로 다른 revision의 간선을 이어 경로를 만들지 않는다.
@@ -711,6 +792,10 @@ JSON 문자열 배열, 1–1000개·1 MiB 이하 정규 파일, `query --batch`�
 코드 1로 만든다(기본 `none`은 항상 0). 출력에는 `coverage` 블록이 있어 **변경 파일만
 확인했을 때 누락됐을** 영향 심볼 수와 목록을 제시한다 — 사전 점검의 가치를 수치로
 남긴다. text·markdown의 coverage 문장은 `--limit`과 상관없이 전체 수를 센다.
+
+`--workspace`에서는 멤버 아래의 테스트 디렉터리(`pkgs/m/test/` 등)도 테스트로 분류한다.
+경로는 스캔 루트 기준이므로 멤버의 테스트는 그 멤버 디렉터리에서 실행한다
+(`(cd pkgs/m && dart test test/m_test.dart)`).
 
 `--format test-list`는 영향받는 테스트 라이브러리의 프로젝트 상대 경로만 한 줄에
 하나씩 낸다 — `dart test`의 인자로 곧바로 쓰는 소비 형식이다. 테스트 선택은
@@ -1188,7 +1273,8 @@ thresholds:
   thresholds 키는 분석 실패(종료 코드 2)다.
 - finding은 검토할 후보와 근거이며 삭제 지시가 아니다.
 - `source-analysis-errors`, `source-unresolved-invocations`, `source-conditional-configuration`은
-  관측된 **파일**의 finding에 붙는다. 특정 선언이 원인이라고 단정하지 않는다.
+  관측된 **파일**의 finding에 붙는다. `source-unresolved-invocations`는 `dynamic`이거나
+  해석되지 않은 수신자의 메서드 호출·속성 접근·인덱스·연산자·함수 호출을 센다. 특정 선언이 원인이라고 단정하지 않는다.
   다른 파일에 관측된 동적 호출도 해당 선언을 사용할 수 있으므로 전역 경고도 유지한다.
   한계 목록이 비어 있어도 분석의 완전성이나 안전한 삭제를 보증하지 않는다.
 - `bridges`는 Flutter services의 직접 import만 채널 provenance로 사용한다. re-export

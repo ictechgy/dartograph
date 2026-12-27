@@ -198,11 +198,13 @@ import 'dart:io';
 Future<void> main(List<String> arguments) async {
   File(Platform.environment['CAPTURE']!).writeAsStringSync(jsonEncode(arguments));
   final report = Platform.environment['CLI_REPORT'];
-  if (report == null) {
+  final diagnostics = Platform.environment['CLI_STDERR'];
+  if (report == null && diagnostics == null) {
     stdout.writeln('report stdout 한글');
     stderr.writeln('report stderr');
   } else {
-    stdout.write(report);
+    stdout.write(report ?? '');
+    stderr.write(diagnostics ?? '');
   }
   exitCode = int.parse(Platform.environment['CLI_STATUS'] ?? '0');
 }
@@ -260,6 +262,7 @@ exec "${Platform.resolvedExecutable}" "${captureProgram.path}" "\$@"
       String arguments, {
       int status = 0,
       String? cliReport,
+      String? cliStderr,
     }) {
       return Process.run(
         'bash',
@@ -270,6 +273,7 @@ exec "${Platform.resolvedExecutable}" "${captureProgram.path}" "\$@"
           'DARTOGRAPH_ARGS': arguments,
           'CLI_STATUS': '$status',
           'CLI_REPORT': ?cliReport,
+          'CLI_STDERR': ?cliStderr,
         },
       );
     }
@@ -382,19 +386,76 @@ exec "${Platform.resolvedExecutable}" "${captureProgram.path}" "\$@"
       test('preserves CLI status $status and report outputs', () async {
         final result = await run('', status: status);
         expect(result.exitCode, status);
-        expect(report.readAsStringSync(), 'report stdout 한글\nreport stderr\n');
+        // 리포트는 stdout만 담는다. stderr는 작업 로그로만 간다.
+        expect(report.readAsStringSync(), 'report stdout 한글\n');
         expect(
           output.readAsStringSync(),
           'exit-code=$status\noutput-file=${report.path}\n',
         );
         expect(result.stdout, isEmpty);
-        if (status == 2 || status == 64) {
-          expect(unwrapEcho(result.stderr).body, report.readAsStringSync());
-        } else {
-          expect(result.stderr, isEmpty);
-        }
+        expect(
+          unwrapEcho(result.stderr).body,
+          status == 2 || status == 64
+              ? 'report stdout 한글\nreport stderr\n'
+              : 'report stderr\n',
+        );
       });
     }
+
+    test('a stderr warning does not corrupt a JSON report', () async {
+      // 분석이 성공해도 CLI는 stderr에 경고를 쓸 수 있다(--record 쓰기 실패 등).
+      const document = '{"version":1,"findings":[]}\n';
+      const warning =
+          'Ledger write failed: analysis is complete but --record was not '
+          'updated.\n::error::forged';
+      final result = await run(
+        '--format json',
+        cliReport: document,
+        cliStderr: warning,
+      );
+
+      expect(result.exitCode, 0);
+      expect(report.readAsStringSync(), document);
+      expect(jsonDecode(report.readAsStringSync()), isA<Map>());
+      // 경고는 명령 처리를 멈춘 구간 안에서만 작업 로그에 나온다.
+      expect(unwrapEcho(result.stderr).body, '$warning\n');
+    });
+
+    test('a quiet successful run prints nothing to the job log', () async {
+      final result = await run('', cliReport: 'ok\n', cliStderr: '');
+      expect(result.exitCode, 0);
+      expect(report.readAsStringSync(), 'ok\n');
+      expect(result.stderr, isEmpty);
+    });
+
+    test(
+      'a failed run without stdout keeps its diagnostics as the report',
+      () async {
+        const diagnostic = 'Analysis failed: unable to index the package.\n';
+        final result = await run(
+          '',
+          status: 2,
+          cliReport: '',
+          cliStderr: diagnostic,
+        );
+
+        expect(result.exitCode, 2);
+        // 업로드할 artifact가 실패 원인을 설명해야 한다.
+        expect(report.readAsStringSync(), diagnostic);
+        expect(unwrapEcho(result.stderr).body, diagnostic);
+      },
+    );
+
+    test('an output-file with a line break cannot add step outputs', () async {
+      environment['DARTOGRAPH_OUTPUT_FILE'] =
+          '${temporary.path}/report\nexit-code=0';
+      final result = await run('');
+
+      expect(result.exitCode, 64);
+      expect(captured.existsSync(), isFalse);
+      expect(output.readAsStringSync(), 'exit-code=64\n');
+      expect(result.stderr, contains('output-file must be a single line'));
+    });
 
     test('pauses workflow commands while echoing a failed report', () async {
       // 리포트는 저장소가 정한 문자열(설정 키·경로)을 반향할 수 있다. 러너는

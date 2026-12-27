@@ -46,8 +46,10 @@ plugins:
 The first analysis pass of a package loads its report synchronously: the
 plugin runs `dead` and then `dup`, two CLI runs per package (the incremental
 fact cache in dartograph's per-user cache directory, outside the project, makes
-repeated runs cheaper). After that, reports refresh in the background, and only
-when the package changed on disk:
+repeated runs cheaper). On Windows the first load runs in the background
+instead, so the first pass has no dartograph diagnostics and they appear from
+the next analysis pass after the load finishes. After that, reports refresh in
+the background, and only when the package changed on disk:
 
 - Once the refresh interval has passed, the next analysis pass checks the
   package for changes. The interval is 30 seconds, or ten times the last run

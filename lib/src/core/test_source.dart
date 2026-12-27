@@ -4,19 +4,35 @@ bool isTestSourceUri(
   String? source, {
   Iterable<String> packageRoots = const [],
 }) {
-  if (source == null || !source.startsWith('project:')) return false;
-  var relative = source.substring('project:'.length);
+  final relative = packageRelativeSourcePath(
+    source,
+    packageRoots: packageRoots,
+  );
+  return relative != null &&
+      const [
+        'test/',
+        'integration_test/',
+        'example/test/',
+        'example/integration_test/',
+      ].any(relative.startsWith);
+}
+
+/// `project:` [source]를 소유 패키지 기준 상대 경로로 바꾼다.
+///
+/// [packageRoots]는 스캔 루트 기준 패키지 디렉터리(`pkgs/a`)다. 가장 긴 소유
+/// 경로를 뗀다. 소유 패키지가 없으면 스캔 루트 기준 경로 그대로다. `project:`
+/// 소스가 아니면 null이다.
+String? packageRelativeSourcePath(
+  String? source, {
+  Iterable<String> packageRoots = const [],
+}) {
+  if (source == null || !source.startsWith('project:')) return null;
+  final relative = source.substring('project:'.length);
   var owner = '';
   for (final root in packageRoots) {
     if (root.length > owner.length && relative.startsWith('$root/')) {
       owner = root;
     }
   }
-  if (owner.isNotEmpty) relative = relative.substring(owner.length + 1);
-  return const [
-    'test/',
-    'integration_test/',
-    'example/test/',
-    'example/integration_test/',
-  ].any(relative.startsWith);
+  return owner.isEmpty ? relative : relative.substring(owner.length + 1);
 }

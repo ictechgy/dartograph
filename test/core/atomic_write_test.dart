@@ -93,5 +93,43 @@ void main() {
       expect(temporary.listSync(), hasLength(1));
       expect(temporary.listSync().single.path, endsWith('/occupied'));
     });
+
+    String modeOf(String path) =>
+        (FileStat.statSync(path).mode & 0x1ff).toRadixString(8);
+
+    test(
+      'keeps the permissions of an existing target (sync and async)',
+      () async {
+        for (final mode in ['600', '640', '755']) {
+          final syncTarget = File('${temporary.path}/sync-$mode')
+            ..writeAsStringSync('token');
+          final asyncTarget = File('${temporary.path}/async-$mode')
+            ..writeAsStringSync('token');
+          Process.runSync('chmod', [mode, syncTarget.path, asyncTarget.path]);
+
+          AtomicWrite.stringSync(syncTarget, 'merged');
+          await AtomicWrite.string(asyncTarget, 'merged');
+
+          expect(modeOf(syncTarget.path), mode);
+          expect(modeOf(asyncTarget.path), mode);
+          expect(syncTarget.readAsStringSync(), 'merged');
+          expect(asyncTarget.readAsStringSync(), 'merged');
+        }
+      },
+      skip: Platform.isWindows ? 'POSIX permission bits' : false,
+    );
+
+    test(
+      'a new target gets the default permissions of a newly created file',
+      () {
+        final reference = File('${temporary.path}/reference')..createSync();
+        final target = File('${temporary.path}/fresh');
+
+        AtomicWrite.stringSync(target, 'payload');
+
+        expect(modeOf(target.path), modeOf(reference.path));
+      },
+      skip: Platform.isWindows ? 'POSIX permission bits' : false,
+    );
   });
 }

@@ -72,6 +72,7 @@ Future<SchemaIndexResult> indexSchema(
   final linkEscapes = <String>{};
   final linkedDirectories = LinkedDirectoryVisits();
   final dartScanners = <_SchemaFileScanner>[];
+  final hierarchy = _TypeHierarchy(root.path, context.packageName);
   final files = indexProjectFiles(
     root,
     boundary: root.path,
@@ -98,14 +99,26 @@ Future<SchemaIndexResult> indexSchema(
       counts.unreadableFiles++;
       continue;
     }
-    final scanner = _SchemaFileScanner(relative, source, context, counts);
+    final scanner = _SchemaFileScanner(relative, source, context);
     if (file.path.endsWith('.drift')) {
       scanner.scanDriftFile();
+      counts.add(scanner.counts);
+      facts.addAll(scanner.facts);
     } else {
-      scanner.scanDartFile(file.path);
+      scanner.scanDartFile(file.path, collectInto: hierarchy);
       dartScanners.add(scanner);
     }
-    facts.addAll(scanner.facts);
+  }
+  // 인스턴스 필드의 값은 그 타입을 이어받는 선언이 모두 보인 뒤에야 믿을 수 있다.
+  // 하위 타입이 바꿀 수 있는 필드를 읽은 파일만 완성된 계층으로 다시 읽는다.
+  for (var i = 0; i < dartScanners.length; i++) {
+    final first = dartScanners[i];
+    if (first.virtualReads.any(hierarchy.mayBeOverridden)) {
+      dartScanners[i] = _SchemaFileScanner(first.path, first.source, context)
+        ..scanDartFile(first.absolutePath!, settled: hierarchy);
+    }
+    counts.add(dartScanners[i].counts);
+    facts.addAll(dartScanners[i].facts);
   }
   await _attachDeclarationIds(root.path, dartScanners);
   facts.sort(_compareFacts);
@@ -286,14 +299,36 @@ final class _SchemaCounts {
 
   /// 지원 표면 밖 SQL 패키지별 import 파일 수다.
   final unsupportedFiles = <String, int>{};
+
+  /// 한 파일의 계수를 전체 장부에 더한다.
+  void add(_SchemaCounts file) {
+    dynamicRelations += file.dynamicRelations;
+    skippedSqlLiterals += file.skippedSqlLiterals;
+    driftUnverifiedNames += file.driftUnverifiedNames;
+    invalidNames += file.invalidNames;
+    unreadableFiles += file.unreadableFiles;
+    parseErrorFiles += file.parseErrorFiles;
+    nonRelationalFileCount += file.nonRelationalFileCount;
+    unsupportedFileCount += file.unsupportedFileCount;
+    for (final MapEntry(:key, :value) in file.nonRelationalFiles.entries) {
+      nonRelationalFiles.update(key, (n) => n + value, ifAbsent: () => value);
+    }
+    for (final MapEntry(:key, :value) in file.unsupportedFiles.entries) {
+      unsupportedFiles.update(key, (n) => n + value, ifAbsent: () => value);
+    }
+  }
 }
 
 /// 파일 밖에서 한 번 읽는 프로젝트 설정 — pubspec 의존성과 drift 명명 규칙이다.
 final class _ProjectContext {
-  _ProjectContext(this.dependencies, this.driftNamingReason);
+  _ProjectContext(this.dependencies, this.driftNamingReason, this.packageName);
 
   /// pubspec이 선언한 의존성 이름 — 구별되는 API 이름의 프로젝트 수준 게이트다.
   final Set<String> dependencies;
+
+  /// pubspec의 `name`이다 — `package:<name>/…` import가 이 프로젝트의 `lib/`
+  /// 파일인지 가리는 데 쓴다. 읽지 못하면 null이다.
+  final String? packageName;
 
   /// drift의 기본 snake_case 파생을 믿을 수 없는 이유다. null이면 믿는다.
   final String? driftNamingReason;
@@ -301,6 +336,7 @@ final class _ProjectContext {
   static _ProjectContext read(String root) => _ProjectContext(
     _pubspecDependencies(p.join(root, 'pubspec.yaml')),
     _driftNamingReason(p.join(root, 'build.yaml')),
+    _pubspecName(p.join(root, 'pubspec.yaml')),
   );
 }
 
@@ -322,6 +358,21 @@ Set<String> _pubspecDependencies(String path) {
   } on FileSystemException {
     // UTF-8 디코드·읽기 실패도 같다. graph 색인처럼 분석을 멈추지 않는다.
     return const {};
+  }
+}
+
+/// pubspec의 패키지 이름이다. 읽지 못하면 null이다(의존성 읽기와 같은 수습).
+String? _pubspecName(String path) {
+  final file = File(path);
+  if (!file.existsSync()) return null;
+  try {
+    final document = loadYaml(readConfigurationSync(file));
+    final name = document is YamlMap ? document['name'] : null;
+    return name is String && name.isNotEmpty ? name : null;
+  } on FormatException {
+    return null;
+  } on FileSystemException {
+    return null;
   }
 }
 
@@ -506,13 +557,18 @@ bool _isHighSurrogate(int unit) => unit >= 0xD800 && unit <= 0xDBFF;
 
 /// 한 파일의 스캔 상태 — 사실 방출과 위치 계산을 맡는다.
 final class _SchemaFileScanner {
-  _SchemaFileScanner(this.path, this.source, this.context, this.counts)
+  _SchemaFileScanner(this.path, this.source, this.context)
     : lineInfo = LineInfo.fromContent(source);
 
   final String path;
   final String source;
   final _ProjectContext context;
-  final _SchemaCounts counts;
+
+  /// 이 파일 하나의 계수다 — 파일을 다시 읽으면 통째로 바꿔 끼운다.
+  final counts = _SchemaCounts();
+
+  /// 값을 믿고 읽은 인스턴스 필드(선언 타입 이름과 필드 이름)다.
+  final virtualReads = <_VirtualField>{};
   final LineInfo lineInfo;
   final facts = <Map<String, Object?>>[];
 
@@ -534,7 +590,13 @@ final class _SchemaFileScanner {
     }
   }
 
-  void scanDartFile(String absolutePath) {
+  /// [collectInto]는 첫 패스가 타입 계층을 모으는 곳이고, [settled]는 모든 파일을
+  /// 본 뒤의 계층이다 — 주어지면 하위 타입이 바꿀 수 있는 인스턴스 필드를 믿지 않는다.
+  void scanDartFile(
+    String absolutePath, {
+    _TypeHierarchy? collectInto,
+    _TypeHierarchy? settled,
+  }) {
     this.absolutePath = absolutePath;
     final parsed = parseString(
       content: source,
@@ -544,7 +606,12 @@ final class _SchemaFileScanner {
     if (parsed.errors.isNotEmpty) counts.parseErrorFiles++;
     final imported = _importedPackages(parsed.unit);
     _countObservedPackages(imported);
-    final bindings = _StringBindings.collect(parsed.unit);
+    collectInto?.collect(parsed.unit, absolutePath);
+    final bindings = _StringBindings(
+      virtualReads,
+      settled,
+      _TypeHierarchy.unitKey(absolutePath),
+    );
     final gated = _GatedVisitor(
       this,
       _Surfaces(imported, context.dependencies),
@@ -650,71 +717,701 @@ String? _packageName(String? uri) {
   return slash < 0 ? null : uri.substring('package:'.length, slash);
 }
 
-/// `const sql = '…'`·`final table = 'users'` — 파일 수준의 한 단계 상수 해석이다.
+/// `const sql = '…'`·`final table = 'users'` — 한 단계 상수 해석이다.
 ///
-/// 같은 이름이 다른 값으로 다시 묶이면 어느 쪽도 믿지 않는다 — 잘못된 관계명을
-/// 싣는 오귀속보다 사용 지점의 동적 근거가 낫다.
-final class _StringBindings extends RecursiveAstVisitor<void> {
-  final values = <String, String>{};
+/// 이름을 파일 전역 표로 찾지 않고 사용 지점의 어휘 범위를 안쪽부터 따라가며
+/// 찾는다. 가장 가까운 선언이 `const`·`final` 문자열 리터럴 변수일 때만 값을
+/// 돌려준다 — 매개변수·catch 변수·패턴 변수·getter·메서드·다른 초기식이 그 이름을
+/// 가리면 값을 모른다. 다른 클래스의 필드나 다른 함수의 지역 상수는 범위 밖이라
+/// 보이지 않는다. 파일에 선언이 없는 이름(import·상속)은 풀지 않는다 — 잘못된
+/// 관계명을 싣는 오귀속보다 사용 지점의 동적 근거가 낫다.
+///
+/// 이 순서는 Dart의 식별자 찾기와 같다. 클래스 범위에는 그 클래스가 직접 선언한
+/// 멤버만 있어서, 물려받은 멤버보다 같은 파일의 최상위 선언이 먼저 잡힌다
+/// (`const table = 'users'`가 있으면 상위 클래스의 `table` getter를 물려받은
+/// 클래스의 `table`도 최상위 상수다). 어휘 범위에서 못 찾은 이름만 `this.이름`이
+/// 된다.
+///
+/// 인스턴스 필드는 가상이다 — 메서드 안의 `table`은 `this.table`이고, 그
+/// 메서드를 물려받은 하위 타입이 `table`을 재정의하면 다른 값을 읽는다. 그래서
+/// 인스턴스 필드의 초기값은 [_TypeHierarchy]가 재정의 가능성을 부정할 때만 믿는다.
+/// static 필드와 최상위·지역 상수는 재정의되지 않는다.
+final class _StringBindings {
+  _StringBindings(this._virtualReads, this._settled, this._unit);
 
-  /// 바인딩 이름별 선언 리터럴 — 게이트 호출이 이름으로 쓰면 원시 리터럴
-  /// 패스가 선언 자리에서 같은 SQL을 다시 사실로 만들지 않게 억제한다.
-  final literals = <String, List<StringLiteral>>{};
-  final _poisoned = <String>{};
+  /// 값을 믿고 읽은 인스턴스 필드를 적는 곳이다.
+  final Set<_VirtualField> _virtualReads;
 
-  static _StringBindings collect(CompilationUnit unit) {
-    final bindings = _StringBindings();
-    unit.accept(bindings);
-    return bindings;
+  /// 모든 파일을 본 뒤의 계층이다. null이면 첫 패스라 읽은 필드를 적기만 한다.
+  final _TypeHierarchy? _settled;
+
+  /// 읽고 있는 파일이다 — 필드를 선언한 타입을 계층에서 찾는 키다.
+  final String _unit;
+
+  /// 범위 노드별 선언표다. 값이 null인 이름은 값을 모르는 선언이다.
+  final _scopes = Map<AstNode, Map<String, StringLiteral?>>.identity();
+
+  /// [use]가 가리키는 상수의 값과 선언 리터럴이다.
+  ({String value, StringLiteral literal})? resolve(SimpleIdentifier use) {
+    final name = use.name;
+    for (AstNode? scope = use.parent; scope != null; scope = scope.parent) {
+      final declared = _scopes[scope] ??= _declarations(scope);
+      if (!declared.containsKey(name)) continue;
+      final literal = declared[name];
+      final value = literal?.stringValue;
+      if (literal == null || value == null) return null;
+      // 지역 변수는 선언 뒤에서만 읽을 수 있다.
+      final local = scope is! CompilationUnit && !_isTypeDeclaration(scope);
+      if (local && literal.offset > use.offset) return null;
+      final field = _instanceField(scope, literal, name);
+      if (field != null) {
+        if (_settled?.mayBeOverridden(field) ?? false) return null;
+        _virtualReads.add(field);
+      }
+      return (value: value, literal: literal);
+    }
+    return null;
   }
 
-  /// 리터럴이 아닌 선언(파라미터·비리터럴 초기화·루프·패턴 변수)이 같은 이름을
-  /// 가지면 어느 사용이 상수를 가리키는지 어휘 범위 없이 알 수 없다 — 귀속을 끊는다.
-  void _poison(String? name) {
-    if (name == null) return;
-    values.remove(name);
-    _poisoned.add(name);
+  /// [literal]이 [scope] 타입의 인스턴스 필드 초기값이면 그 필드다.
+  _VirtualField? _instanceField(
+    AstNode scope,
+    StringLiteral literal,
+    String name,
+  ) {
+    final owner = _typeDeclarationName(scope);
+    final declaration = literal.parent?.parent?.parent;
+    if (owner == null ||
+        declaration is! FieldDeclaration ||
+        declaration.isStatic) {
+      return null;
+    }
+    return (unit: _unit, type: owner, member: name);
+  }
+
+  static bool _isTypeDeclaration(AstNode node) =>
+      node is ClassDeclaration ||
+      node is MixinDeclaration ||
+      node is EnumDeclaration ||
+      node is ExtensionDeclaration ||
+      node is ExtensionTypeDeclaration;
+
+  /// [scope]가 직접 선언하는 이름이다. 범위를 만들지 않는 노드는 빈 표다.
+  Map<String, StringLiteral?> _declarations(AstNode scope) {
+    final names = <String, StringLiteral?>{};
+    void opaque(String? name) {
+      if (name != null) names[name] = null;
+    }
+
+    void variables(VariableDeclarationList list) {
+      for (final variable in list.variables) {
+        final name = variable.name.lexeme;
+        final initializer = variable.initializer;
+        final fixed = list.isConst || list.isFinal;
+        // 같은 범위의 두 번째 선언은 오류다 — 어느 쪽도 믿지 않는다.
+        names[name] =
+            fixed && initializer is StringLiteral && !names.containsKey(name)
+            ? initializer
+            : null;
+      }
+    }
+
+    void statements(List<Statement> body) {
+      for (final statement in body) {
+        if (statement is VariableDeclarationStatement) {
+          variables(statement.variables);
+        } else if (statement is FunctionDeclarationStatement) {
+          opaque(statement.functionDeclaration.name.lexeme);
+        } else if (statement is PatternVariableDeclarationStatement) {
+          _DeclaredNames.under(statement).forEach(opaque);
+        }
+      }
+    }
+
+    void parameters(FormalParameterList? list) {
+      for (final parameter in list?.parameters ?? const <FormalParameter>[]) {
+        opaque(parameter.name?.lexeme);
+      }
+    }
+
+    switch (scope) {
+      case CompilationUnit():
+        for (final declaration in scope.declarations) {
+          if (declaration is TopLevelVariableDeclaration) {
+            variables(declaration.variables);
+          } else if (declaration is FunctionDeclaration) {
+            // 최상위 함수와 getter·setter다.
+            opaque(declaration.name.lexeme);
+          }
+        }
+      case Block():
+        statements(scope.statements);
+      case SwitchPatternCase():
+        _DeclaredNames.under(scope.guardedPattern).forEach(opaque);
+        statements(scope.statements);
+      case SwitchMember():
+        statements(scope.statements);
+      case SwitchExpressionCase():
+        _DeclaredNames.under(scope.guardedPattern).forEach(opaque);
+      case IfStatement():
+        final clause = scope.caseClause;
+        if (clause != null) _DeclaredNames.under(clause).forEach(opaque);
+      case IfElement():
+        final clause = scope.caseClause;
+        if (clause != null) _DeclaredNames.under(clause).forEach(opaque);
+      case ForStatement():
+        _DeclaredNames.under(scope.forLoopParts).forEach(opaque);
+      case ForElement():
+        _DeclaredNames.under(scope.forLoopParts).forEach(opaque);
+      case CatchClause():
+        opaque(scope.exceptionParameter?.name.lexeme);
+        opaque(scope.stackTraceParameter?.name.lexeme);
+      case FunctionExpression():
+        parameters(scope.parameters);
+      case MethodDeclaration():
+        parameters(scope.parameters);
+      case ConstructorDeclaration():
+        parameters(scope.parameters);
+      default:
+        if (_isTypeDeclaration(scope)) {
+          final members = _MemberNames();
+          scope.visitChildren(members);
+          members.opaque.forEach(opaque);
+          members.fields.forEach(variables);
+        }
+    }
+    return names;
+  }
+}
+
+/// 노드 아래에서 선언되는 변수 이름(지역 변수·루프 변수·패턴 변수)이다.
+final class _DeclaredNames extends RecursiveAstVisitor<void> {
+  final names = <String>{};
+
+  static Set<String> under(AstNode node) {
+    final collector = _DeclaredNames();
+    node.accept(collector);
+    return collector.names;
   }
 
   @override
-  void visitFormalParameterList(FormalParameterList node) {
-    for (final parameter in node.parameters) {
-      _poison(parameter.name?.lexeme);
-    }
-    super.visitFormalParameterList(node);
+  void visitVariableDeclaration(VariableDeclaration node) {
+    names.add(node.name.lexeme);
+    super.visitVariableDeclaration(node);
   }
 
   @override
   void visitDeclaredIdentifier(DeclaredIdentifier node) {
-    _poison(node.name.lexeme);
+    names.add(node.name.lexeme);
     super.visitDeclaredIdentifier(node);
   }
 
   @override
   void visitDeclaredVariablePattern(DeclaredVariablePattern node) {
-    _poison(node.name.lexeme);
+    names.add(node.name.lexeme);
     super.visitDeclaredVariablePattern(node);
+  }
+}
+
+/// 인스턴스 필드 하나 — 선언한 파일([_TypeHierarchy.unitKey]), 선언 타입 이름,
+/// 필드 이름이다. 타입 이름은 라이브러리 안에서만 유일해 파일을 함께 둔다.
+typedef _VirtualField = ({String unit, String type, String member});
+
+/// 하위 타입을 가질 수 있는 타입 선언의 이름이다. extension과 extension type은
+/// 인스턴스 필드를 선언하지 못하고 가상 호출도 없다.
+String? _typeDeclarationName(AstNode node) => switch (node) {
+  ClassDeclaration() => node.namePart.typeName.lexeme,
+  MixinDeclaration() => node.name.lexeme,
+  EnumDeclaration() => node.namePart.typeName.lexeme,
+  _ => null,
+};
+
+/// 스캔한 Dart 파일 전체의 타입 선언을 **선언한 라이브러리와 이름**으로 묶은
+/// 계층이다.
+///
+/// 구문만 보지만 이름만으로 잇지는 않는다. 서로 다른 라이브러리의 같은 이름
+/// 선언(`a.dart`의 `Mid`와 `b.dart`의 `Mid`)은 다른 타입이고, 상위 타입 참조는 그
+/// 파일의 import·export·part를 따라 이 프로젝트의 선언 하나로 푼다([_targets]).
+/// 간선은 두 가지다.
+///
+/// - 넉넉한 간선: 하위 타입과 그 상위 타입을 **찾을** 때 쓴다. 풀린 참조는 그
+///   선언으로, 풀지 못한 참조(다른 패키지·조건부 import·스캔하지 않은 파일)는
+///   같은 이름의 프로젝트 선언 전부로 잇는다 — 이 프로젝트의 선언일 수도 있다.
+/// - 풀린 간선: 어떤 선언을 "이미 깔린 상위 타입"이라고 **제외**할 때 쓴다.
+///   참조가 프로젝트의 선언 하나로 풀린 것만 따른다 — `class A extends ext.B`의
+///   `ext.B`는 프로젝트의 `B`가 아니다.
+///
+/// 그래서 답은 한쪽으로만 틀린다 — 재정의가 없는데 있다고 할 수는 있어도, 스캔한
+/// 파일 안의 재정의를 놓치지는 않는다. 스캔 범위 밖(다른 패키지)의 하위 타입은
+/// 보지 못한다.
+final class _TypeHierarchy {
+  _TypeHierarchy(this._packageRoot, this._packageName);
+
+  /// `package:<이름>/…`을 `lib/` 파일로 풀 때 쓰는 패키지 루트와 이름이다.
+  final String _packageRoot;
+  final String? _packageName;
+
+  /// 모은 타입 선언 전부다(선언 자리 하나에 하나).
+  final _declarations = <_TypeDeclaration>[];
+
+  /// 파일별 이름 해석 정보다(정규화한 절대 경로가 키다).
+  final _units = <String, _UnitNames>{};
+
+  _TypeGraph? _graph;
+  Map<String, String>? _libraryOfPart;
+  final _verdicts = <_VirtualField, bool>{};
+
+  /// 계층이 파일을 가리키는 키다 — [collect]와 필드를 읽는 쪽이 같은 값을 쓴다.
+  static String unitKey(String path) => p.normalize(p.absolute(path));
+
+  /// [path]의 [unit]이 선언한 타입과 import·export·part를 모은다.
+  void collect(CompilationUnit unit, String path) {
+    final unitPath = unitKey(path);
+    final names = _UnitNames(
+      isPart: unit.directives.any((directive) => directive is PartOfDirective),
+    );
+    _units[unitPath] = names;
+    // 선언과 import·export·part가 바뀌면 참조가 풀리는 선언도 바뀐다.
+    _libraryOfPart = null;
+    _graph = null;
+    _verdicts.clear();
+    for (final directive in unit.directives) {
+      switch (directive) {
+        case ImportDirective():
+          names.imports.add((
+            target: _projectFile(unitPath, directive),
+            prefix: directive.prefix?.name,
+            combinators: directive.combinators,
+          ));
+        case ExportDirective():
+          names.exports.add((
+            target: _projectFile(unitPath, directive),
+            prefix: null,
+            combinators: directive.combinators,
+          ));
+        case PartDirective():
+          final part = _projectFile(unitPath, directive);
+          if (part != null) names.parts.add(part);
+        default:
+      }
+    }
+    for (final declaration in unit.declarations) {
+      switch (declaration) {
+        case ClassDeclaration():
+          _add(
+            names,
+            unitPath,
+            declaration.namePart.typeName.lexeme,
+            supers: [
+              ?declaration.extendsClause?.superclass,
+              ...?declaration.implementsClause?.interfaces,
+            ],
+            mixins: declaration.withClause?.mixinTypes,
+            body: declaration,
+          );
+        case MixinDeclaration():
+          _add(
+            names,
+            unitPath,
+            declaration.name.lexeme,
+            supers: [
+              ...?declaration.onClause?.superclassConstraints,
+              ...?declaration.implementsClause?.interfaces,
+            ],
+            body: declaration,
+          );
+        case EnumDeclaration():
+          _add(
+            names,
+            unitPath,
+            declaration.namePart.typeName.lexeme,
+            supers: [...?declaration.implementsClause?.interfaces],
+            mixins: declaration.withClause?.mixinTypes,
+            body: declaration,
+          );
+        case ClassTypeAlias():
+          _add(
+            names,
+            unitPath,
+            declaration.name.lexeme,
+            supers: [
+              declaration.superclass,
+              ...?declaration.implementsClause?.interfaces,
+            ],
+            mixins: declaration.withClause.mixinTypes,
+          );
+        case GenericTypeAlias(:final NamedType type):
+          // `typedef Alias = A;` — 별칭을 거친 상속도 같은 타입으로 닿는다.
+          // 대상이 프로젝트 밖 타입이면(`typedef Renamed = ext.External;`) 별칭을
+          // mixin으로 쓴 자리도 프로젝트 밖 mixin을 쓴 것이다.
+          _add(
+            names,
+            unitPath,
+            declaration.name.lexeme,
+            supers: const [],
+            mixins: [type],
+          );
+        case GenericTypeAlias():
+          // 함수·레코드 타입의 별칭은 mixin이 될 수 없다. 이름만 선언으로 적는다.
+          names.declared.add(declaration.name.lexeme);
+        default:
+      }
+    }
+  }
+
+  /// [directive]의 URI가 가리키는 이 프로젝트의 파일이다. 다른 패키지·`dart:`·
+  /// 조건부 import처럼 대상을 정하지 못하면 null이다.
+  String? _projectFile(String unitPath, UriBasedDirective directive) {
+    if (directive is NamespaceDirective &&
+        directive.configurations.isNotEmpty) {
+      return null;
+    }
+    final value = directive.uri.stringValue;
+    final uri = value == null ? null : Uri.tryParse(value);
+    if (uri == null || uri.path.isEmpty) return null;
+    if (uri.scheme.isEmpty) {
+      return p.normalize(
+        p.joinAll([p.dirname(unitPath), ...uri.path.split('/')]),
+      );
+    }
+    final segments = uri.pathSegments;
+    if (uri.scheme != 'package' ||
+        segments.length < 2 ||
+        segments.first != _packageName) {
+      return null;
+    }
+    return p.normalize(p.joinAll([_packageRoot, 'lib', ...segments.skip(1)]));
+  }
+
+  void _add(
+    _UnitNames names,
+    String unitPath,
+    String name, {
+    required List<NamedType> supers,
+    List<NamedType>? mixins,
+    AstNode? body,
+  }) {
+    names.declared.add(name);
+    _TypeReference reference(NamedType type) => (
+      unit: unitPath,
+      prefix: type.importPrefix?.name.lexeme,
+      name: type.name.lexeme,
+    );
+    final mixedIn = [...?mixins?.map(reference)];
+    final members = _InstanceMemberNames();
+    body?.visitChildren(members);
+    _declarations.add((
+      unit: unitPath,
+      name: name,
+      supers: [...supers.map(reference), ...mixedIn],
+      mixins: mixedIn,
+      members: members.names,
+    ));
+  }
+
+  /// [field]를 선언한 타입의 인스턴스가 아닌 객체에서 그 타입의 메서드가 돌 때
+  /// [field]가 다른 선언으로 읽힐 수 있는지 본다.
+  bool mayBeOverridden(_VirtualField field) =>
+      _verdicts[field] ??= _overridden(field);
+
+  bool _overridden(_VirtualField field) {
+    final graph = _graph ??= _build();
+    final type = (library: _libraryOf(field.unit), name: field.type);
+    final member = field.member;
+    // 한 라이브러리에 같은 이름의 선언이 여럿이면(유효하지 않은 코드) 하위 타입이
+    // 어느 쪽을 잇는지 모른다. 모으지 못한 선언도 계층을 모른다. 하위 타입이
+    // 없다는 판정보다 먼저 본다.
+    if (graph.count[type] != 1) return true;
+    final subtypes = _reach(type, graph.subtypes)..remove(type);
+    if (subtypes.isEmpty) return false;
+    // [type]이 이미 깔고 있는 프로젝트의 선언이다. 풀린 간선만 따른다 — 이름만으로
+    // 이으면 `class A extends ext.B`와 `class B extends A`가 `A → B → A`로 돌아,
+    // 하위 타입 `B`가 `A`의 상위 타입으로 보인다.
+    final below = _reach(type, graph.resolved);
+    for (final subtype in subtypes) {
+      final sites = {subtype, ..._reach(subtype, graph.supers)}..remove(type);
+      for (final site in sites) {
+        if (graph.members[site]?.contains(member) ?? false) return true;
+      }
+      // 프로젝트 밖 mixin은 그 이름을 선언할 수 있다. 따질 것은 mixin의 이름이
+      // 아니라 **적용한 자리**다. [type]의 상위 타입이 적용한 mixin은 [type]의
+      // 필드보다 아래라 제외하지만, 하위 타입 쪽 선언이 적용한 mixin은 [type]이
+      // 같은 이름을 이미 깔고 있어도 필드 위에 다시 놓인다 —
+      // `class B extends A with ext.External`의 `ext.External`은 `A`가 상속한
+      // 프로젝트의 `External`도, `A`가 먼저 적용한 같은 mixin도 아니다.
+      final pending = [
+        for (final site in sites)
+          if (!below.contains(site) || graph.count[site] != 1) site,
+      ];
+      final seen = <_TypeKey>{};
+      while (pending.isNotEmpty) {
+        final site = pending.removeLast();
+        if (!seen.add(site)) continue;
+        for (final reference
+            in graph.mixins[site] ?? const <_TypeReference>[]) {
+          // 참조가 프로젝트의 선언 하나로 풀리는지 확인한다. 풀리지 않거나
+          // (`with ext.External` — 다른 패키지의 타입일 수 있다) 여러 선언에
+          // 걸리면 그 mixin이 무엇을 선언하는지 모른다.
+          final targets = _targets(reference);
+          if (targets.length != 1) return true;
+          // 프로젝트의 별칭이면 이 자리에 그 대상이 적용된다. 별칭이 [type]
+          // 아래에도 쓰였더라도(`typedef T = ext.External`) 여기서는 위에 놓인다.
+          pending.add(targets.single);
+        }
+      }
+    }
+    return false;
+  }
+
+  /// 모은 선언을 라이브러리와 이름으로 묶고 간선을 잇는다.
+  _TypeGraph _build() {
+    final graph = _TypeGraph();
+    final byName = <String, Set<_TypeKey>>{};
+    final keyed = <(_TypeKey, _TypeDeclaration)>[];
+    for (final declaration in _declarations) {
+      final key = (
+        library: _libraryOf(declaration.unit),
+        name: declaration.name,
+      );
+      keyed.add((key, declaration));
+      graph.count.update(key, (n) => n + 1, ifAbsent: () => 1);
+      (byName[declaration.name] ??= {}).add(key);
+      (graph.members[key] ??= {}).addAll(declaration.members);
+      (graph.mixins[key] ??= []).addAll(declaration.mixins);
+    }
+    for (final (key, declaration) in keyed) {
+      final supers = graph.supers[key] ??= {};
+      final resolved = graph.resolved[key] ??= {};
+      for (final reference in declaration.supers) {
+        final targets = _targets(reference);
+        if (targets.length == 1) resolved.add(targets.single);
+        // 풀지 못한 참조는 같은 이름의 프로젝트 선언 어느 것일 수도 있다.
+        final reached = targets.isEmpty
+            ? byName[reference.name] ?? const <_TypeKey>{}
+            : targets;
+        supers.addAll(reached);
+        for (final parent in reached) {
+          (graph.subtypes[parent] ??= {}).add(key);
+        }
+      }
+    }
+    return graph;
+  }
+
+  /// [unitPath] 파일이 속한 라이브러리의 호스트 파일이다. 호스트를 찾지 못한
+  /// part는 자기 자신이 라이브러리다.
+  String _libraryOf(String unitPath) {
+    final unit = _units[unitPath];
+    if (unit == null || !unit.isPart) return unitPath;
+    final libraries = _libraryOfPart ??= {
+      for (final MapEntry(:key, :value) in _units.entries)
+        for (final part in value.parts) part: key,
+    };
+    return libraries[unitPath] ?? unitPath;
+  }
+
+  /// [reference]가 가리키는 이 프로젝트의 선언이다.
+  ///
+  /// 같은 라이브러리(호스트와 part)가 선언했으면 그 선언이다(import보다 먼저다).
+  /// 아니면 그 라이브러리가 import한 프로젝트 파일이 선언·재수출하는 선언이다.
+  /// 유효한 Dart에서 같은 이름을 두 import가 내면 모호한 참조라 컴파일되지
+  /// 않으므로, 프로젝트 쪽이 내는 이름은 그 선언이다. 접두사가 있으면 그 접두사의
+  /// import만 본다. 비어 있으면 풀지 못한 참조(다른 패키지·조건부 import·스캔하지
+  /// 않은 파일)이고, 둘 이상이면 어느 선언인지 모른다.
+  Set<_TypeKey> _targets(_TypeReference reference) {
+    final libraryPath = _libraryOf(reference.unit);
+    final prefix = reference.prefix;
+    final name = reference.name;
+    if (prefix == null && _declares(libraryPath, name)) {
+      return {(library: libraryPath, name: name)};
+    }
+    final found = <_TypeKey>{};
+    for (final import in _units[libraryPath]?.imports ?? const []) {
+      if (import.prefix == prefix && _passes(import.combinators, name)) {
+        _collectProviders(import.target, name, <String>{}, found);
+      }
+    }
+    return found;
+  }
+
+  /// [libraryPath]의 라이브러리(호스트와 part)가 [name]을 선언하는지다.
+  bool _declares(String libraryPath, String name) {
+    final library = _units[libraryPath];
+    if (library == null) return false;
+    return library.declared.contains(name) ||
+        library.parts.any(
+          (part) => _units[part]?.declared.contains(name) ?? false,
+        );
+  }
+
+  /// 프로젝트 파일 [target]의 라이브러리가 내놓는 [name]의 선언을 [found]에
+  /// 모은다 — 직접 선언했거나 프로젝트 파일에서 재수출한 것이다. 라이브러리가
+  /// 직접 선언한 이름은 재수출한 같은 이름을 가린다.
+  void _collectProviders(
+    String? target,
+    String name,
+    Set<String> seen,
+    Set<_TypeKey> found,
+  ) {
+    if (target == null || !seen.add(target)) return;
+    if (_declares(target, name)) {
+      found.add((library: target, name: name));
+      return;
+    }
+    for (final export in _units[target]?.exports ?? const <_NamespaceLink>[]) {
+      if (_passes(export.combinators, name)) {
+        _collectProviders(export.target, name, seen, found);
+      }
+    }
+  }
+
+  /// `show`·`hide`를 지나 [name]이 보이는지다.
+  static bool _passes(List<Combinator> combinators, String name) {
+    for (final combinator in combinators) {
+      switch (combinator) {
+        case ShowCombinator(:final shownNames):
+          if (!shownNames.any((shown) => shown.name == name)) return false;
+        case HideCombinator(:final hiddenNames):
+          if (hiddenNames.any((hidden) => hidden.name == name)) return false;
+      }
+    }
+    return true;
+  }
+
+  /// [start]에서 [edges]를 따라 닿는 선언들이다. [start]는 순환일 때만 든다.
+  static Set<_TypeKey> _reach(
+    _TypeKey start,
+    Map<_TypeKey, Set<_TypeKey>> edges,
+  ) {
+    final seen = <_TypeKey>{};
+    final pending = [...?edges[start]];
+    while (pending.isNotEmpty) {
+      final key = pending.removeLast();
+      if (seen.add(key)) pending.addAll(edges[key] ?? const {});
+    }
+    return seen;
+  }
+}
+
+/// 타입 선언 하나의 신원이다 — 선언한 라이브러리(호스트 파일의 정규화한 절대
+/// 경로)와 이름이다. 이름은 라이브러리 안에서만 유일하다.
+typedef _TypeKey = ({String library, String name});
+
+/// 선언 자리 하나다. [supers]는 extends·with·implements·on·별칭 대상의 참조
+/// 전부고, [mixins]는 그 가운데 `with` 절과 별칭 대상이다 — 프로젝트 밖 타입은
+/// 멤버를 볼 수 없어, 그 참조가 프로젝트의 선언으로 풀리는지 따로 확인한다.
+/// [members]는 직접 선언한 인스턴스 멤버(필드·getter·메서드) 이름이다.
+typedef _TypeDeclaration = ({
+  String unit,
+  String name,
+  List<_TypeReference> supers,
+  List<_TypeReference> mixins,
+  Set<String> members,
+});
+
+/// [_TypeHierarchy]가 모은 선언을 [_TypeKey]로 묶어 이은 그래프다.
+final class _TypeGraph {
+  /// 키별 선언 수다.
+  final count = <_TypeKey, int>{};
+
+  /// 넉넉한 상위 타입 간선과 그 역방향이다.
+  final supers = <_TypeKey, Set<_TypeKey>>{};
+  final subtypes = <_TypeKey, Set<_TypeKey>>{};
+
+  /// 참조가 프로젝트의 선언 하나로 풀린 상위 타입 간선이다.
+  final resolved = <_TypeKey, Set<_TypeKey>>{};
+
+  final members = <_TypeKey, Set<String>>{};
+  final mixins = <_TypeKey, List<_TypeReference>>{};
+}
+
+/// 상위 타입 절이나 별칭 대상에 쓰인 타입 참조다.
+typedef _TypeReference = ({String unit, String? prefix, String name});
+
+/// import·export 지시문 하나다. [target]은 이 프로젝트의 파일이고, 다른 패키지나
+/// 정하지 못한 대상은 null이다.
+typedef _NamespaceLink = ({
+  String? target,
+  String? prefix,
+  List<Combinator> combinators,
+});
+
+/// 파일 하나의 이름 해석 정보다.
+final class _UnitNames {
+  _UnitNames({required this.isPart});
+
+  /// `part of` 파일인지다 — import는 호스트 라이브러리의 것을 쓴다.
+  final bool isPart;
+
+  /// 이 파일이 선언한 타입·별칭 이름이다.
+  final declared = <String>{};
+
+  final imports = <_NamespaceLink>[];
+  final exports = <_NamespaceLink>[];
+
+  /// 이 파일의 part 파일 경로다.
+  final parts = <String>[];
+}
+
+/// 타입 선언이 직접 선언하는 인스턴스 멤버 이름이다. setter는 getter를 바꾸지
+/// 못해 뺀다. 선언 머리의 매개변수(선언 생성자의 필드)는 넣는다.
+final class _InstanceMemberNames extends RecursiveAstVisitor<void> {
+  final names = <String>{};
+
+  @override
+  void visitFieldDeclaration(FieldDeclaration node) {
+    if (node.isStatic) return;
+    for (final variable in node.fields.variables) {
+      names.add(variable.name.lexeme);
+    }
   }
 
   @override
-  void visitVariableDeclaration(VariableDeclaration node) {
-    final initializer = node.initializer;
-    final name = node.name.lexeme;
-    if ((node.isConst || node.isFinal) &&
-        initializer is StringLiteral &&
-        initializer.stringValue != null &&
-        !_poisoned.contains(name)) {
-      final value = initializer.stringValue!;
-      if (values[name] case final existing? when existing != value) {
-        _poison(name);
-      } else {
-        values[name] = value;
-        literals.putIfAbsent(name, () => []).add(initializer);
-      }
-    } else {
-      _poison(name);
+  void visitMethodDeclaration(MethodDeclaration node) {
+    if (!node.isStatic && !node.isSetter) names.add(node.name.lexeme);
+  }
+
+  @override
+  void visitConstructorDeclaration(ConstructorDeclaration node) {}
+
+  @override
+  void visitFormalParameterList(FormalParameterList node) {
+    for (final parameter in node.parameters) {
+      final name = parameter.name?.lexeme;
+      if (name != null) names.add(name);
     }
-    super.visitVariableDeclaration(node);
+  }
+}
+
+/// 타입 선언이 직접 선언하는 멤버 이름이다. 멤버 본문으로는 내려가지 않는다.
+final class _MemberNames extends RecursiveAstVisitor<void> {
+  /// 값을 모르는 멤버(메서드·getter·setter·enum 상수·대표 필드)다.
+  final opaque = <String>{};
+
+  /// 필드 선언이다.
+  final fields = <VariableDeclarationList>[];
+
+  @override
+  void visitFieldDeclaration(FieldDeclaration node) => fields.add(node.fields);
+
+  @override
+  void visitMethodDeclaration(MethodDeclaration node) =>
+      opaque.add(node.name.lexeme);
+
+  @override
+  void visitConstructorDeclaration(ConstructorDeclaration node) {}
+
+  @override
+  void visitEnumConstantDeclaration(EnumConstantDeclaration node) =>
+      opaque.add(node.name.lexeme);
+
+  @override
+  void visitFormalParameterList(FormalParameterList node) {
+    // extension type의 대표 필드 같은 선언 머리의 매개변수다.
+    for (final parameter in node.parameters) {
+      final name = parameter.name?.lexeme;
+      if (name != null) opaque.add(name);
+    }
   }
 }
 
@@ -807,8 +1504,9 @@ final class _GatedVisitor extends RecursiveAstVisitor<void> {
   /// 리터럴 값 또는 바인딩된 상수 값이다.
   String? _literalValue(Expression expression) {
     if (expression is StringLiteral) return expression.stringValue;
-    if (expression is SimpleIdentifier) return bindings.values[expression.name];
-    return null;
+    return expression is SimpleIdentifier
+        ? bindings.resolve(expression)?.value
+        : null;
   }
 
   /// 요약한 인자 식 안의 모든 문자열 리터럴을 소비한다 — 원시 리터럴 패스가
@@ -829,10 +1527,10 @@ final class _GatedVisitor extends RecursiveAstVisitor<void> {
       );
     }
     if (expression is SimpleIdentifier) {
-      final value = bindings.values[expression.name];
-      if (value != null) {
-        consumed.addAll(bindings.literals[expression.name] ?? const []);
-        return scanner.emitSql(value, expression);
+      final bound = bindings.resolve(expression);
+      if (bound != null) {
+        consumed.add(bound.literal);
+        return scanner.emitSql(bound.value, expression);
       }
     }
     scanner.emitDynamic(expression);
@@ -852,7 +1550,8 @@ final class _GatedVisitor extends RecursiveAstVisitor<void> {
       return null;
     }
     if (expression is SimpleIdentifier) {
-      consumed.addAll(bindings.literals[expression.name] ?? const []);
+      final bound = bindings.resolve(expression);
+      if (bound != null) consumed.add(bound.literal);
     }
     final channel = escapeQualified(value);
     scanner.emit(channel, offset: expression.offset, node: expression);
@@ -885,7 +1584,7 @@ final class _GatedVisitor extends RecursiveAstVisitor<void> {
     if (!_columnNameShape.hasMatch(literal.value)) return;
     scanner.emit(
       table,
-      method: escapeName(literal.value),
+      method: literal.value,
       offset: literal.offset,
       node: literal,
     );
@@ -953,7 +1652,7 @@ final class _GatedVisitor extends RecursiveAstVisitor<void> {
     final column = named == null ? variable.name.lexeme : _literalValue(named)!;
     scanner.emit(
       table,
-      method: escapeName(column),
+      method: column,
       offset: variable.name.offset,
       symbol: '$className.${variable.name.lexeme}',
     );
@@ -1071,7 +1770,7 @@ final class _DriftTable {
     if (column == null) return;
     scanner.emit(
       table,
-      method: escapeName(column),
+      method: column,
       offset: name.offset,
       symbol: '$className.${name.lexeme}',
     );

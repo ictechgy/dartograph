@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 /// 분석용 git 조회를 실행하지 않은 이유다.
 enum AnalysisGitRefusal {
@@ -19,7 +21,71 @@ enum AnalysisGitRefusal {
   /// `core.sshCommand`, 로컬 경로 URL의 `remote.<이름>.uploadpack` 등)을 실행한다.
   /// 그 fetch를 끌 수 있는지 확인할 수 없으므로 조회를 실행하지 않는다.
   unavoidableLazyFetch,
+
+  /// git이 [AnalysisGitLimits.timeout] 안에 끝나지 않아 종료시켰다. 멈춘 git
+  /// (FIFO include, 잠긴 index, 느린 파일시스템) 하나가 CLI와 MCP 요청 전체를
+  /// 무기한 세우지 않게 한다. 부분 출력으로 성공한 척하지 않는다.
+  timedOut,
+
+  /// git stdout이 [AnalysisGitLimits.stdoutLimit]을, 또는 stderr가
+  /// [AnalysisGitLimits.stderrLimit]을 넘어 종료시켰다. 잘린 경로 목록을 완전한
+  /// 답으로 쓰지 않는다.
+  outputLimitExceeded,
+
+  /// git의 stdout이나 stderr를 읽다 오류가 났다. 그때까지 받은 바이트가 출력의
+  /// 전부인지 알 수 없으므로, 종료 코드가 0이어도 결과로 쓰지 않는다.
+  outputUnreadable,
 }
+
+/// 분석용 git 프로세스 하나의 실행 한도다.
+final class AnalysisGitLimits {
+  /// 기본값은 큰 저장소의 `status`·`diff`가 끝나기에 충분한 2분과 64 MiB다.
+  const AnalysisGitLimits({
+    this.timeout = const Duration(minutes: 2),
+    this.stdoutLimit = 64 * 1024 * 1024,
+    this.stderrLimit = 16 * 1024 * 1024,
+    this.terminationGrace = const Duration(seconds: 2),
+  });
+
+  /// 프로세스 하나가 끝나기까지 기다리는 최대 시간이다.
+  final Duration timeout;
+
+  /// 메모리에 모으는 stdout 바이트 상한이다.
+  final int stdoutLimit;
+
+  /// 읽어서 버리는 stderr 바이트 상한이다. 모으지 않아도 상한을 둔다 — 끝없이
+  /// 경고를 쓰는 git을 제한 시간 내내 읽고 있지 않는다.
+  final int stderrLimit;
+
+  /// SIGTERM 뒤 SIGKILL까지, 그리고 SIGKILL 뒤 수확까지 기다리는 시간이다.
+  final Duration terminationGrace;
+}
+
+/// 분석용 git 자식에게 줄 환경이다.
+///
+/// 부모 환경에서 `GIT_`로 시작하는 변수를 모두 뺀다. git hook·`rebase --exec`·
+/// bare dotfiles 래퍼가 내보낸 `GIT_DIR`·`GIT_WORK_TREE`·`GIT_INDEX_FILE` 등은
+/// `-C <dir>`보다 먼저 적용돼 다른 저장소를 조용히 읽게 하고,
+/// `GIT_CONFIG_PARAMETERS`·`GIT_EXTERNAL_DIFF`·`GIT_SSH_COMMAND`는 명령을 실행하게
+/// 한다. 그 위에 읽기 전용 조회에 필요한 값만 고정한다.
+///
+/// - `GIT_NO_LAZY_FETCH=1`: 없는 객체를 promisor 원격에서 가져오는 fetch를 끈다.
+///   이 변수를 아는 git에서는 `--no-lazy-fetch`를 붙이지 않은 호출(설정 조회
+///   등)에서도 막힌다. 모르는 git은 무시하므로, 막는 근거는 [AnalysisGit.run]의
+///   promisor 원격 확인이다.
+/// - `GIT_ALLOW_PROTOCOL=`(빈 값): 어떤 전송 프로토콜도 허용하지 않는다.
+/// - `GIT_TERMINAL_PROMPT=0`: 자격증명 프롬프트로 멈추지 않는다.
+/// - `GIT_OPTIONAL_LOCKS=0`: `--no-optional-locks`와 같은 뜻을 자식 git에도 전한다.
+/// - `LC_ALL=C`: 출력 형식을 로캘과 무관하게 둔다.
+Map<String, String> analysisGitEnvironment(Map<String, String> parent) => {
+  for (final entry in parent.entries)
+    if (!entry.key.toUpperCase().startsWith('GIT_')) entry.key: entry.value,
+  'GIT_NO_LAZY_FETCH': '1',
+  'GIT_ALLOW_PROTOCOL': '',
+  'GIT_TERMINAL_PROMPT': '0',
+  'GIT_OPTIONAL_LOCKS': '0',
+  'LC_ALL': 'C',
+};
 
 /// 분석용 git 조회가 저장소 설정의 명령을 끌 수 없어 실행되지 않았다.
 final class AnalysisGitException implements Exception {
@@ -68,16 +134,24 @@ abstract final class AnalysisGit {
   /// 설정을 읽지 못했거나, 끌 수 없는 드라이버 이름이 있거나, promisor 원격의
   /// fetch를 끌 수 없으면 조회를 실행하지 않고 [AnalysisGitException]을 던진다.
   /// git이 없으면 [ProcessException]이다.
+  ///
+  /// 자식 git은 [analysisGitEnvironment]만 물려받고 stdin은 바로 닫힌다.
+  /// 프로세스마다 [limits]의 제한 시간과 stdout·stderr 상한을 적용하고, 넘으면
+  /// SIGTERM → 유예 → SIGKILL로 끝낸 뒤 [AnalysisGitRefusal.timedOut]이나
+  /// [AnalysisGitRefusal.outputLimitExceeded]로 던진다. 두 스트림 가운데 하나를
+  /// 읽다 오류가 나도 같은 방식으로 끝내고 [AnalysisGitRefusal.outputUnreadable]로
+  /// 던진다.
   static Future<AnalysisGitResult> run(
     String workingDirectory,
     List<String> arguments, {
     List<String> configuration = const [],
     String executable = 'git',
+    AnalysisGitLimits limits = const AnalysisGitLimits(),
   }) async {
-    final keys = await _configurationKeys(executable, workingDirectory);
+    final keys = await _configurationKeys(executable, workingDirectory, limits);
     final drivers = parseFilterDriverNames(keys);
     final partialClone = namesPromisorRemote(keys);
-    if (partialClone && !await _knowsNoLazyFetch(executable)) {
+    if (partialClone && !await _knowsNoLazyFetch(executable, limits)) {
       throw const AnalysisGitException(AnalysisGitRefusal.unavoidableLazyFetch);
     }
     final result = await _git(executable, [
@@ -88,7 +162,7 @@ abstract final class AnalysisGit {
       '-C',
       workingDirectory,
       ...arguments,
-    ]);
+    ], limits);
     return (
       exitCode: result.exitCode,
       stdout: result.stdout,
@@ -137,6 +211,7 @@ List<String> _disableFilter(String name) => [
 Future<List<int>> _configurationKeys(
   String executable,
   String workingDirectory,
+  AnalysisGitLimits limits,
 ) async {
   final result = await _git(executable, [
     ..._isolation,
@@ -147,7 +222,7 @@ Future<List<int>> _configurationKeys(
     '--includes',
     '--name-only',
     '--list',
-  ]);
+  ], limits);
   if (result.exitCode != 0) {
     throw const AnalysisGitException(
       AnalysisGitRefusal.configurationUnreadable,
@@ -162,25 +237,116 @@ Future<List<int>> _configurationKeys(
 /// git 가운데 2.44.1 같은 2024년 보안 유지보수판은 그 변수만 따르지만, 그것을
 /// 확인할 방법이 없어 막는 쪽으로 다룬다. `version`은 저장소를 찾지 않아 저장소
 /// 설정을 읽지 않는다. promisor 원격이 있을 때만 묻는다.
-Future<bool> _knowsNoLazyFetch(String executable) async {
-  final probe = await _git(executable, const ['--no-lazy-fetch', 'version']);
+Future<bool> _knowsNoLazyFetch(
+  String executable,
+  AnalysisGitLimits limits,
+) async {
+  final probe = await _git(executable, const [
+    '--no-lazy-fetch',
+    'version',
+  ], limits);
   return probe.exitCode == 0;
 }
 
-Future<_GitOutput> _git(String executable, List<String> arguments) async {
-  final process = await Process.run(
+/// git 프로세스 하나를 한도 안에서 실행한다.
+Future<_GitOutput> _git(
+  String executable,
+  List<String> arguments,
+  AnalysisGitLimits limits,
+) async {
+  final process = await Process.start(
     executable,
     arguments,
-    // 없는 객체를 promisor 원격에서 가져오는 fetch를 끈다. 이 변수를 아는 git에서는
-    // `--no-lazy-fetch`를 붙이지 않은 호출(설정 조회 등)에서도 막힌다. 모르는 git은
-    // 무시하므로, 막는 근거는 [AnalysisGit.run]의 promisor 원격 확인이다.
-    environment: const {'GIT_NO_LAZY_FETCH': '1'},
-    stdoutEncoding: null,
-    // stderr는 어디에도 쓰지 않는다. utf8 디코딩으로 두면 비-UTF8 stderr가
-    // Process.run 안에서 FormatException을 내 호출자의 실패 계약을 빠져나간다.
-    stderrEncoding: null,
+    environment: analysisGitEnvironment(Platform.environment),
+    includeParentEnvironment: false,
   );
-  return (exitCode: process.exitCode, stdout: process.stdout as List<int>);
+  final result = await superviseAnalysisGit(process, limits);
+  return (exitCode: result.exitCode, stdout: result.stdout);
+}
+
+/// 이미 시작한 git [process]를 [limits] 안에서 끝까지 지켜본다.
+///
+/// `Process.run`은 종료와 두 스트림의 끝을 상한 없이 기다리고 출력을 전부
+/// 메모리에 쌓는다. 여기서는 stdin을 바로 닫고, stdout은 [limits]의 상한까지만
+/// 모으며, stderr는 상한까지 읽어서 버린다(어디에도 쓰지 않는다 — 디코딩하지
+/// 않으므로 비-UTF8 stderr도 실패 계약을 빠져나가지 않는다). 제한 시간이나 상한을
+/// 넘거나 스트림을 읽다 오류가 나면 구독을 끊고 자식을 종료시킨 뒤
+/// [AnalysisGitException]으로 던진다 — 스트림 오류를 출력의 끝으로 받아들이면
+/// 잘린 stdout이 종료 코드 0과 함께 완전한 답이 된다.
+///
+/// 시험이 스트림 오류를 만들 수 있게 프로세스를 받는다.
+Future<({int exitCode, List<int> stdout})> superviseAnalysisGit(
+  Process process,
+  AnalysisGitLimits limits,
+) async {
+  // 부모의 stdin(MCP 요청 스트림 등)을 읽으며 기다리지 않게 EOF를 준다. 이미
+  // 끝난 자식의 파이프를 닫다 나는 오류는 결과와 무관하다.
+  unawaited(process.stdin.close().then<void>((_) {}, onError: (Object _) {}));
+  final output = BytesBuilder(copy: false);
+  final stopped = Completer<AnalysisGitRefusal>();
+  final stdoutDone = Completer<void>();
+  final stderrDone = Completer<void>();
+  void finish(Completer<void> completer) {
+    if (!completer.isCompleted) completer.complete();
+  }
+
+  void stop(AnalysisGitRefusal refusal) {
+    if (!stopped.isCompleted) stopped.complete(refusal);
+  }
+
+  var discarded = 0;
+  final stdoutSubscription = process.stdout.listen(
+    (chunk) {
+      if (output.length + chunk.length > limits.stdoutLimit) {
+        return stop(AnalysisGitRefusal.outputLimitExceeded);
+      }
+      output.add(chunk);
+    },
+    onDone: () => finish(stdoutDone),
+    onError: (Object _) => stop(AnalysisGitRefusal.outputUnreadable),
+    cancelOnError: true,
+  );
+  final stderrSubscription = process.stderr.listen(
+    (chunk) {
+      discarded += chunk.length;
+      if (discarded > limits.stderrLimit) {
+        stop(AnalysisGitRefusal.outputLimitExceeded);
+      }
+    },
+    onDone: () => finish(stderrDone),
+    onError: (Object _) => stop(AnalysisGitRefusal.outputUnreadable),
+    cancelOnError: true,
+  );
+  final timer = Timer(limits.timeout, () => stop(AnalysisGitRefusal.timedOut));
+  final finished = Future.wait<Object?>([
+    process.exitCode,
+    stdoutDone.future,
+    stderrDone.future,
+  ]).then<Object>((values) => values.first as int);
+  final Object outcome;
+  try {
+    outcome = await Future.any<Object>([finished, stopped.future]);
+  } finally {
+    timer.cancel();
+  }
+  if (outcome is int) {
+    return (exitCode: outcome, stdout: output.takeBytes());
+  }
+  // 손자 프로세스가 파이프를 쥐고 있어도 EOF를 기다리지 않는다.
+  await stdoutSubscription.cancel();
+  await stderrSubscription.cancel();
+  process.kill();
+  final exited = await process.exitCode
+      .then<int?>((code) => code)
+      .timeout(limits.terminationGrace, onTimeout: () => null);
+  if (exited == null) {
+    process.kill(ProcessSignal.sigkill);
+    // SIGKILL 뒤에도 수확되지 않으면 더 기다리지 않는다.
+    await process.exitCode
+        .then<int?>((code) => code)
+        .timeout(limits.terminationGrace, onTimeout: () => null);
+  }
+  throw AnalysisGitException(outcome as AnalysisGitRefusal);
 }
 
 /// `git config -z --name-only --list` 출력에 promisor 원격(부분 클론) 설정이

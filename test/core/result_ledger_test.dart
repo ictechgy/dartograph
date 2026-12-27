@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:dartograph/src/core/config_source.dart';
 import 'package:dartograph/src/core/result_ledger.dart';
 import 'package:path/path.dart' as p;
 import 'package:test/test.dart';
@@ -76,6 +77,173 @@ void main() {
       expect(after.skippedLines, 1);
       expect(after.entries.map((e) => e.command), ['dead', 'rules']);
     },
+  );
+
+  test(
+    'a final line cut inside a multibyte character is one skipped line',
+    () async {
+      final ledger = ResultLedger(directory.path);
+      await ledger.append(_entry('dead'));
+      // 한글 경로를 쓰던 중 전원이 끊긴 모양: '한'(ED 95 9C)의 앞 두 바이트만 남는다.
+      await ledger.file.writeAsBytes([
+        ...utf8.encode('{"command":"'),
+        0xed,
+        0x95,
+      ], mode: FileMode.append);
+
+      final damaged = await ledger.read();
+
+      expect(damaged.skippedLines, 1);
+      expect(damaged.entries.map((e) => e.command), ['dead']);
+    },
+  );
+
+  test('invalid UTF-8 in the middle only loses its own line', () async {
+    final ledger = ResultLedger(directory.path);
+    await ledger.append(_entry('dead'));
+    await ledger.file.writeAsBytes([0xff, 0xfe, 0x0a], mode: FileMode.append);
+    await ledger.append(_entry('rules'));
+
+    final damaged = await ledger.read();
+
+    expect(damaged.skippedLines, 1);
+    expect(damaged.entries.map((e) => e.command), ['dead', 'rules']);
+  });
+
+  test('a line over the byte limit is skipped without buffering it', () async {
+    final ledger = ResultLedger(directory.path);
+    await ledger.append(_entry('dead'));
+    final sink = ledger.file.openWrite(mode: FileMode.append);
+    // 상한의 두 배를 넘는 한 줄(개행으로 끝난다)과 그 뒤의 정상 항목.
+    final block = List<int>.filled(64 * 1024, 0x78);
+    for (var written = 0; written <= ledgerLineLimit * 2; written += 65536) {
+      sink.add(block);
+    }
+    sink.add([0x0a]);
+    await sink.close();
+    await ledger.append(_entry('rules'));
+
+    final damaged = await ledger.read();
+
+    expect(damaged.skippedLines, 1);
+    expect(damaged.entries.map((e) => e.command), ['dead', 'rules']);
+  });
+
+  test(
+    'an entry over the line limit is shortened before it is written',
+    () async {
+      final ledger = ResultLedger(directory.path);
+      final ids = [
+        for (var index = 0; index < 20000; index++)
+          'project:lib/src/generated/module_$index.dart::'
+              'GeneratedDeclarationNumber$index',
+      ];
+      final entry = LedgerEntry(
+        recordedAt: DateTime.utc(2026, 9, 16),
+        toolVersion: '1.0.0',
+        command: 'dead',
+        exitCode: 1,
+        failedItems: ids,
+      );
+      expect(
+        utf8.encode(jsonEncode(entry.toJson())).length,
+        greaterThan(ledgerLineLimit),
+      );
+
+      final written = await ledger.append(entry);
+      await ledger.append(_entry('rules'));
+
+      // 쓴 줄은 읽기 상한 안이고, 덜어 낸 수가 줄에 남는다.
+      final lines = await ledger.file.readAsLines();
+      expect(
+        utf8.encode(lines.first).length,
+        lessThanOrEqualTo(ledgerLineLimit),
+      );
+      expect(written.failedItemsOmitted, greaterThan(0));
+      expect(
+        written.failedItems.length + written.failedItemsOmitted,
+        ids.length,
+      );
+      expect(written.failedItems, ids.sublist(0, written.failedItems.length));
+
+      final read = await ledger.read();
+      expect(read.skippedLines, 0);
+      expect(read.entries.map((e) => e.command), ['dead', 'rules']);
+      expect(read.entries.first.exitCode, 1);
+      expect(read.entries.first.failedItems, written.failedItems);
+      expect(read.entries.first.failedItemsOmitted, written.failedItemsOmitted);
+    },
+  );
+
+  test('an entry within the limit is written as it is', () async {
+    final ledger = ResultLedger(directory.path);
+    final entry = LedgerEntry(
+      recordedAt: DateTime.utc(2026, 9, 16),
+      toolVersion: '1.0.0',
+      command: 'dead',
+      exitCode: 1,
+      failedItems: const ['a', 'b'],
+    );
+
+    expect(identical(await ledger.append(entry), entry), isTrue);
+    expect(
+      await ledger.file.readAsString(),
+      isNot(contains('failedItemsOmitted')),
+    );
+  });
+
+  test(
+    'an entry that cannot fit even without failed items is refused',
+    () async {
+      final ledger = ResultLedger(directory.path);
+      await ledger.append(_entry('dead'));
+      final before = await ledger.file.readAsBytes();
+      final entry = LedgerEntry(
+        recordedAt: DateTime.utc(2026, 9, 16),
+        toolVersion: '1.0.0',
+        command: 'dead',
+        exitCode: 1,
+        inputs: {'baseline': 'x' * (ledgerLineLimit + 1)},
+        failedItems: const ['a'],
+      );
+
+      await expectLater(
+        ledger.append(entry),
+        throwsA(isA<LedgerLineLimitException>()),
+      );
+      expect(await ledger.file.readAsBytes(), before);
+    },
+  );
+
+  test('an unterminated oversized tail counts as one skipped line', () async {
+    final ledger = ResultLedger(directory.path);
+    await ledger.append(_entry('dead'));
+    await ledger.file.writeAsBytes(
+      List<int>.filled(ledgerLineLimit + 1, 0x78),
+      mode: FileMode.append,
+    );
+
+    final damaged = await ledger.read();
+
+    expect(damaged.skippedLines, 1);
+    expect(damaged.entries.map((e) => e.command), ['dead']);
+  });
+
+  test(
+    'a ledger path that is not a regular file is refused before opening',
+    () async {
+      await Directory(directory.path).create(recursive: true);
+      final ledger = ResultLedger(directory.path);
+      final made = await Process.run('mkfifo', [ledger.file.path]);
+      expect(made.exitCode, 0, reason: '${made.stderr}');
+
+      // 쓰는 쪽이 없는 FIFO는 열면 영구 대기한다.
+      await expectLater(
+        ledger.read().timeout(const Duration(seconds: 10)),
+        throwsA(isA<NonRegularFileException>()),
+      );
+    },
+    skip: Platform.isWindows ? 'mkfifo is POSIX' : false,
   );
 
   test('the commit filter selects matching entries only', () async {

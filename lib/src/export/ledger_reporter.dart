@@ -49,7 +49,8 @@ abstract final class LedgerReporter {
       output.writeln(
         '${entry.recordedAt.toUtc().toIso8601String()}  '
         '${ReportEscapes.escapeText(entry.command)}  exit=${entry.exitCode}  '
-        'failed=${entry.failedItems.length}  '
+        'failed=${entry.failedItems.length + entry.failedItemsOmitted}  '
+        '${entry.failedItemsOmitted > 0 ? 'failed-omitted=${entry.failedItemsOmitted}  ' : ''}'
         'commit=${ReportEscapes.escapeText(entry.commit ?? '-')}  '
         'inputs=${ReportEscapes.escapeText(inputs)}',
       );

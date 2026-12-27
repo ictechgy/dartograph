@@ -79,6 +79,22 @@ git(2.45 미만)이면 부분 클론에서 git을 실행하지 않는다(fail-cl
 읽으므로 diff에는 `--no-renames`를 붙인다. 바뀐 파일 목록은 같다. PATH의 git 실행 파일과 git이 설정
 파일을 읽는 동작 자체(include가 가리키는 파일 포함)는 여전히 신뢰 경계 안이다.
 
+git 하위 프로세스는 부모 환경의 `GIT_*` 변수(`GIT_DIR`·`GIT_WORK_TREE`·`GIT_CONFIG_*`·
+`GIT_SSH_COMMAND` 등)를 모두 지운 환경에서 실행한다. git 훅이나 `rebase --exec` 안에서 상속한
+`GIT_DIR`이 `-C`를 이겨 다른 저장소를 읽게 하지 않는다. 더하는 값은 `GIT_NO_LAZY_FETCH=1`, 빈
+`GIT_ALLOW_PROTOCOL`, `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`, `LC_ALL=C`뿐이다. stdin은
+닫고, 호출마다 2분 기한과 stdout 64 MiB·stderr 16 MiB 한도를 둔다. 넘거나 출력을 읽다 오류가
+나면 SIGTERM 뒤 SIGKILL로 끝내고 거부된 git 호출로 보고한다(설정의 include가 FIFO를 가리켜도 CLI와 MCP 서버가 멈추지 않는다). `--record`의
+commit은 현재 디렉터리가 아니라 분석한 패키지 루트의 HEAD다.
+
+`setup`은 고쳐 쓰는 설정 파일의 POSIX 권한을 지키고(`0600`인 `.mcp.json`이 넓어지지 않는다),
+설정 파일이 심볼릭 링크이면 쓰지 않고 종료 코드 64로 거부한다(`--install --force`는 명시적
+교체다). MCP `tools/call`은 `inputSchema`와 맞지 않는 인자를 도구 실행 전에 `-32602`로 거부한다.
+analysis server 플러그인은 `cli_path`를 절대 경로나 PATH의 절대 디렉터리에서 찾은 이름으로만
+실행하고 CLI 실행에 5분 한도를 둔다(Windows는 동기 실행을 끊을 수 없어 첫 로드도 같은 한도의
+백그라운드 실행이다). 복합 액션은 보고서를
+stdout만으로 만들고 stderr는 작업 로그에 따로 보인다.
+
 VS Code 확장은 실행할 CLI(`dartograph.executable`)를 사용자(원격) 설정에서만 받는다(machine
 범위). 작업 공간 `.vscode/settings.json`의 값은 신뢰한 작업 공간에서도 무시된다. 값은 절대 경로나
 PATH의 명령 이름이어야 한다. 상대 경로는 실행 디렉터리인 패키지 폴더를 기준으로 풀려 저장소가

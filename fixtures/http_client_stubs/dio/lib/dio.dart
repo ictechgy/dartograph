@@ -1,9 +1,16 @@
 // package:dio 5.11.1의 API 모양만 흉내 낸 스텁이다.
 class Response<T> {}
 
-class BaseOptions {
-  BaseOptions({this.baseUrl = '', this.method = 'GET'});
-  String baseUrl;
+/// 실제 dio처럼 `baseUrl`은 `BaseOptions`와 `RequestOptions`가 함께 쓰는 mixin이
+/// 선언한다.
+mixin OptionsMixin {
+  String baseUrl = '';
+}
+
+class BaseOptions with OptionsMixin {
+  BaseOptions({String baseUrl = '', this.method = 'GET'}) {
+    this.baseUrl = baseUrl;
+  }
   String method;
 }
 
@@ -12,10 +19,11 @@ class Options {
   String? method;
 }
 
-class RequestOptions {
-  RequestOptions({this.path = '', this.baseUrl = '', this.method = 'GET'});
+class RequestOptions with OptionsMixin {
+  RequestOptions({this.path = '', String baseUrl = '', this.method = 'GET'}) {
+    this.baseUrl = baseUrl;
+  }
   String path;
-  String baseUrl;
   String method;
   RequestOptions copyWith({String? path, String? baseUrl, String? method}) =>
       this;

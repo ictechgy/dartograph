@@ -120,12 +120,19 @@ final class DioJoin extends UrlJoin {
 /// dio 연결에 쓰는 base다. 알려진 경로 부분과 앵커를 담는다.
 final class DioBase {
   /// 필드를 직접 받는다. [path]는 `/`로 시작한다.
-  const DioBase({required this.path, required this.anchor, this.authority});
+  const DioBase({
+    required this.path,
+    required this.anchor,
+    this.authority,
+    this.swallowsPath = false,
+  });
 
   /// `https://host/v1` 같은 리터럴 base URL을 읽는다.
   ///
   /// http(s) scheme이 없거나 host가 비었으면 null이다 — dio는 상대 base로
-  /// 요청을 보낼 수 없어 결과를 주장하지 않는다.
+  /// 요청을 보낼 수 없어 결과를 주장하지 않는다. base에 query·fragment가 있으면
+  /// 단순 연결한 요청 경로가 그 뒤에 붙어 URL의 경로가 되지 못한다 — 경로를
+  /// 주장하지 않는 base([swallowsPath])다.
   static DioBase? parseLiteral(String url) {
     final match = RegExp(r'^https?://([^/?#]*)([^?#]*)').firstMatch(url);
     if (match == null || match.group(1)!.isEmpty) return null;
@@ -134,6 +141,7 @@ final class DioBase {
       path: match.group(2)!,
       anchor: 'root',
       authority: _authorityPattern.hasMatch(rawAuthority) ? rawAuthority : null,
+      swallowsPath: match.end < url.length,
     );
   }
 
@@ -145,6 +153,9 @@ final class DioBase {
 
   /// 리터럴 base의 소문자 `host[:port]`다.
   final String? authority;
+
+  /// base가 query·fragment로 끝나 뒤에 붙는 요청 경로가 경로가 아닌지다.
+  final bool swallowsPath;
 }
 
 /// 조립 결과다.
@@ -251,14 +262,20 @@ _Located? _locate(List<UrlPart> parts, UrlJoin join) {
   if (first is LiteralUrlPart && _hasScheme(first.text)) {
     return _locateAbsolute(parts, dots: dots);
   }
-  if (first is LiteralUrlPart && first.text.startsWith('//')) {
+  // `Uri.https`의 경로 인자는 이미 경로다 — `//`로 시작해도 새 authority가
+  // 아니다.
+  if (join is! UriPathJoin &&
+      first is LiteralUrlPart &&
+      first.text.startsWith('//')) {
     return _locateAbsolute(parts, dots: dots);
   }
   final second = parts.length > 1 ? parts[1] : null;
+  // 앞 값이 `https:`인지 `https://host`인지 모른다 — 앞쪽이면 `//` 뒤가 host,
+  // 뒤쪽이면 경로의 일부다. 어느 쪽도 주장하지 않는다.
   if (first is! LiteralUrlPart &&
       second is LiteralUrlPart &&
       second.text.startsWith('//')) {
-    return _locateAbsolute(parts.sublist(1), dots: dots);
+    return null;
   }
   if (first is! LiteralUrlPart) {
     return _locateAfterBase(parts.sublist(1), join);
@@ -295,7 +312,7 @@ List<UrlPart> _rootedParts(List<UrlPart> parts) {
 
 /// 전체 URL 리터럴(`scheme://…`)이나 network-path 참조(`//…`)에서 scheme·
 /// userinfo를 떼고 host를 authority로 옮긴다(`compose.strip`).
-_Located _locateAbsolute(List<UrlPart> parts, {required bool dots}) {
+_Located? _locateAbsolute(List<UrlPart> parts, {required bool dots}) {
   final literal = (parts.first as LiteralUrlPart).text;
   final afterScheme = literal.startsWith('//')
       ? literal.substring(2)
@@ -316,23 +333,28 @@ _Located _locateAbsolute(List<UrlPart> parts, {required bool dots}) {
   );
 }
 
-/// host에 보간이 섞였다 — host를 모르므로 base 앵커다.
-_Located _locateAfterDynamicHost(List<UrlPart> rest, {required bool dots}) {
+/// host 리터럴 뒤에 보간이 이어진다 — 그 값이 host의 나머지인지 경로를 여는지
+/// 모르므로 host를 주장하지 않고, 뒤 리터럴의 `/` 꼬리만 base 앵커로 남긴다.
+/// `/`가 든 리터럴이 없거나 `?`·`#`가 먼저 오면 경로 전체가 그 값 안에 있을 수
+/// 있다 — 증명할 수 없는 결합(null)이다.
+_Located? _locateAfterDynamicHost(List<UrlPart> rest, {required bool dots}) {
   for (var index = 0; index < rest.length; index++) {
     final part = rest[index];
     if (part is! LiteralUrlPart) continue;
     final start = part.text.indexOf(RegExp(r'[/?#]'));
     if (start < 0) continue;
-    final head = part.text.substring(start);
-    final path = head.startsWith('/') ? head : '/$head';
+    if (part.text[start] != '/') return null;
     return _Located(
-      mergeUrlLiterals([LiteralUrlPart(path), ...rest.skip(index + 1)]),
+      mergeUrlLiterals([
+        LiteralUrlPart(part.text.substring(start)),
+        ...rest.skip(index + 1),
+      ]),
       'base',
       null,
       dots: dots,
     );
   }
-  return _Located(const [LiteralUrlPart('/')], 'base', null, dots: dots);
+  return null;
 }
 
 /// 단순 연결의 미상 base 뒤 상대 경로만 `ambiguous-base-join:`으로 센다.
@@ -342,6 +364,7 @@ bool _ambiguousJoin(List<UrlPart> parts, UrlJoin join) {
   // dio는 리터럴 경로가 상대·`//`일 때와, 앞 보간 뒤 리터럴이 그럴 때만 결합이
   // 모호하다. 경로 전체가 값이면 결합이 아니라 경로를 모르는 것이다.
   if (join is DioJoin) {
+    if (join.base?.swallowsPath ?? false) return false;
     return first is LiteralUrlPart || second is LiteralUrlPart;
   }
   return first is! LiteralUrlPart &&
@@ -358,6 +381,10 @@ _Located? _locateDio(List<UrlPart> parts, DioBase? base) {
   if (first is LiteralUrlPart && RegExp(r'^https?:').hasMatch(first.text)) {
     return _locateAbsolute(parts, dots: true);
   }
+  // query·fragment로 끝나는 base 뒤에서는 요청 경로가 경로가 되지 못한다. 앞머리
+  // 값이 절대 URL이 아니면 값 뒤 `/` 꼬리도 query의 일부다
+  // (`https://h/v1?q=` + `x/items`).
+  if (base != null && base.swallowsPath) return null;
   // 경로 앞머리가 값이면 base를 알아도 그 값이 절대 URL·여러 세그먼트일 수
   // 있다. 값 뒤 `/` 리터럴의 꼬리만 증명된다.
   if (first is! LiteralUrlPart) return _dioAfterValue(parts);

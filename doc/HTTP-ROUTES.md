@@ -40,7 +40,7 @@ dartograph routes --role client [--format json] [--wrappers http-wrappers.json] 
 
 | 라이브러리(확인 버전) | 인식 | base 결합 | 근거 |
 |---|---|---|---|
-| package:http 1.6.0 | 최상위 `get`·`post`·`put`·`patch`·`delete`·`head`·`read`·`readBytes`, `Client`(구현 타입 포함) 같은 이름 메서드, `BaseRequest` 하위 타입 생성자(`Request('PATCH', uri)`) | base 없음. `Uri.parse` 문자열은 host 뒤 경로가 root, 앞 보간 뒤 `/`면 base. `Uri.https`·`Uri.http`의 경로 인자는 host가 동적이어도 root(authority에 `/`가 오면 `FormatException`) | `lib/http.dart`, Dart SDK `Uri` 동작(아래 표) |
+| package:http 1.6.0 | 최상위 `get`·`post`·`put`·`patch`·`delete`·`head`·`read`·`readBytes`, `Client`(구현 타입 포함) 같은 이름 메서드, `BaseRequest` 하위 타입 생성자(`Request('PATCH', uri)`) | base 없음. `Uri.parse` 문자열은 host 뒤 경로가 root, 앞 보간 뒤 `/`면 base. host까지만 있는 리터럴 뒤에 값이 바로 오거나(`'https://h$p'`) 값 뒤가 `//`로 시작하면 dynamic이다. `start`·`end` 구간 인자가 있는 `Uri.parse`도 dynamic이다. `Uri.https`·`Uri.http`의 경로 인자는 host가 동적이어도 root(authority에 `/`가 오면 `FormatException`)이고 `//`로 시작해도 경로다 | `lib/http.dart`, Dart SDK `Uri` 동작(아래 표) |
 | dio 5.11.1 | `Dio` 동사 메서드와 `*Uri` 변형, `request`/`requestUri`의 `Options(method:)`(dio가 대문자로 바꿈) | **단순 연결**: `path`가 `http:`·`https:`로 시작하지 않으면 `baseUrl + path`, `:/`가 정확히 하나면 그 뒤의 `//`를 `/`로 바꾼 다음 `Uri.parse(url).normalizePath()` | `lib/src/options.dart` `RequestOptions.uri`, `lib/src/dio_mixin.dart` `checkOptions`·`Options.compose` |
 | retrofit 4.10.0 / retrofit_generator 10.2.11 | `@RestApi` 클래스의 `Method` 하위 어노테이션(`@GET`…`@OPTIONS`, `@Method`), `@Path` | **이중 규칙**: ① `_combineBaseUrls(dio.options.baseUrl, baseUrl)` — 어노테이션 base가 절대면 그대로, 상대면 dio base에 RFC 3986 `resolveUri`, 비면 dio base ② 경로는 `@Path` `replaceAll` 치환 후 **dio 단순 연결** | `lib/src/generator.dart` `_generateCombineBaseUrlsMethod`·`_generatePath`·`compose(...).copyWith(baseUrl:)` |
 | chopper 8.7.0 / chopper_generator 8.7.0 | `@ChopperApi` 클래스의 `Method` 하위 어노테이션(`@GET`/`@Get`…), `@Path`(`replaceFirst`) | **이중 규칙**: ① 생성 시 `_generateUrl`이 base·경로 문자열을 합침(둘 다 `/` 없으면 `/` 삽입, 둘 다 있으면 하나 제거, 그 밖은 `//`→`/`) ② 실행 시 `Request.buildUri`가 절대 URL이 아니면 `ChopperClient.baseUrl`과 슬래시 결합(`rightStrip('/') + '/' + leftStrip('/')`) | chopper_generator `lib/src/generator.dart` `_generateUrl`, chopper `lib/src/request.dart` `buildUri`·`_mergeUri` |
@@ -60,22 +60,66 @@ Dart SDK `Uri` 동작(3.13.3 실행 확인): `Uri.parse`는 점 세그먼트를 
 
 - 문자열: 리터럴·인접 문자열·보간·`+` 연결, analyzer 상수 평가(`const`, 파일 밖·패키지
   상수 포함), 초기식이 있는 final 최상위 변수·static·인스턴스 필드, 함수 안에서 다시
-  대입되지 않는 지역 변수를 따라간다. 그 밖은 값 조각이다.
+  대입되지 않는 지역 변수를 따라간다. 그 밖은 값 조각이다. 지역 변수의 쓰기는 대입·증감
+  뿐 아니라 `for (x in …)`의 루프 대상과 패턴 대입(`(x, _) = …`)도 포함한다. 인스턴스
+  final 필드는 분석한 소스 안의 하위 타입이 같은 이름의 getter·필드로 재정의하면 값
+  조각이다(분석하지 않은 패키지의 하위 타입은 보지 못한다). 하위 타입이 직접 선언하지
+  않고 mixin·상위 클래스에서 다른 getter를 받는 경우(`class Api = Base with Replacement;`)도
+  재정의다. 테스트를 제외한 출력에서는 테스트 파일에만 있는 재정의를 세지 않는다.
+- 식 하나를 푸는 데는 조각 512개·리터럴 8,192자·방문 4,096회의 상한이 있다. 서로를 여러
+  번 보간하는 선언처럼 상한을 넘는 식은 dynamic이고 `route-value-budget:`로 센다.
 - 보간은 세그먼트 전체를 채울 때만 `{}`다. 세그먼트 일부·한 세그먼트에 둘 이상이면 dynamic과
   `channelPrefix`다. 끝에 붙은 지역 변수가 `?`로 시작하거나 빈 값뿐이면 query 꼬리로 뗀다
   (`queryTailStripped`).
 - dio base: 수신 식이 `Dio(BaseOptions(baseUrl: 리터럴))`(인라인·변수 초기식·cascade
-  `..options.baseUrl =`)일 때만 리터럴 base다. 프로젝트 어디서든 그 변수·`options`·
-  `baseUrl`·`method`를 다시 쓰거나, 누구의 것인지 모르는 쓰기가 있으면 모든 리터럴 base를
-  버린다(base 앵커). 미상 base 뒤 경로가 `/`로 시작하면 base, 상대면 dynamic과
+  `..options.baseUrl =`)일 때만 리터럴 base다. package:dio가 선언한 `Dio`·`BaseOptions`·
+  `Options` 생성자만 읽는다(프로젝트의 하위 타입 생성자는 인자를 그대로 넘긴다는 보장이
+  없다). 프로젝트 어디서든 그 변수·`options`·`baseUrl`·`method`를 다시 쓰면 그 변수의
+  리터럴 base·동사를 버리고, 누구의 것인지 모르는 쓰기가 있으면 모든 리터럴 base를
+  버린다(base 앵커). 매개변수, 별칭(`final other = dio`, `final o = dio.options`), 주입받은
+  필드처럼 새 생성식이 아닌 값이 담긴 변수를 거친 쓰기가 누구의 것인지 모르는 쓰기다.
+  루프가 선언한 변수(`for (final d in clients)`)처럼 값을 보지 못한 변수와 `dynamic` 수신
+  객체를 거친 쓰기도 같다 — 새 생성식만 담긴 변수의 쓰기만 그 변수에 머문다. `dynamic`
+  수신 객체의 `options = …` 교체, 수신 객체를 거쳐 다른 값을 대입한 필드(`box.client =
+  dio`), 하위 타입·mixin이 getter로 재정의한 필드(`Dio get x => shared`)를 거친 쓰기도
+  누구의 것인지 모르는 쓰기다. 두
+  dio가 같은 `BaseOptions` 변수를 받으면 어느 쪽의 설정 쓰기든 그 options를 버린다.
+  cascade는 `Dio()`·`Dio(BaseOptions(…))`의 직접 절일 때만 새 객체의 초기 설정이다 —
+  `Dio(opts)..options.baseUrl = …`는 `opts`를 쓴 것이고, cascade 안 콜백의 쓰기는 그대로
+  쓰기이며, 프로젝트 하위 타입 생성식의 cascade는 누구의 것인지 모르는 쓰기다. 앞 절에서
+  `options`를 새 객체로 바꿔도 그렇다 — 하위 타입은 `options` getter를 재정의할 수 있다
+  (`BaseOptions get options => shared`).
+  extension type의 생성자는 객체를 만들지 않는다 — `extension type View(Dio wrapped)
+  implements Dio`의 `View(d)`는 `d` 그 객체고 `Settings(opts)`는 `opts`다. 기본 생성자로
+  감싼 식을 거친 쓰기(`View(d)..options = next`, `Settings(opts)..baseUrl = …`)는 감싼
+  변수를 거친 쓰기로 세고, `View(d).request(…)`는 `d`의 설정으로 읽는다. 변수에 담은
+  wrapper(`final v = View(d)`)는 별칭이고, 이름 붙은 생성자·factory로 만든 wrapper는 무엇을
+  감싸는지 모르므로 그 쓰기는 누구의 것인지 모르는 쓰기다.
+  cascade 절인 호출은 그 호출보다 앞선 절만 반영한 설정으로 읽는다 —
+  `Dio(old)..request('/early')..options = next..request('/orders')`의 첫 호출은 `old`, 둘째는
+  `next`다. 복합 대입(`??=`, `+=`)이나 출처를 모르는 options 값처럼 읽지 못하는 절 뒤의
+  호출은 미상이다.
+  dio가 어느 클라이언트인지와 어느 `BaseOptions` 객체를 드는지는 따로 따진다 — 새로 만든
+  dio도 남이 드는 설정 객체를 들 수 있다. `Dio(d.options)`, `e.options = opts`,
+  `e.options = d.options`, 쓰기 전에 설정을 붙이는 cascade(`Dio()..options = opts
+  ..options.baseUrl = …`)는 객체를 나눠 쓰므로, `e.options.baseUrl = …`은 `d`와 `opts`로
+  만든 모든 dio의 base·동사도 버린다(아무것도 나누지 않는 dio는 그대로다). 설정 객체가
+  어디서 왔는지 따라갈 수 없으면(`BaseOptions` 변수의 별칭, 함수 결과, 생성자 매개변수,
+  프로젝트 하위 타입 `AppDio() : super(opts)`) 누구의 것인지 모르는 쓰기다. 수신 객체의
+  타입이 타입 매개변수(`T extends Dio`)이거나 `baseUrl`을 선언한 mixin(`OptionsMixin`)인
+  쓰기, extension·하위 타입 안에서 `this`의 `options`·`baseUrl`·`method`를 쓰는 쓰기도 같다.
+  query·fragment가 있는 base URL은 뒤에 붙는 경로를 삼키므로 dynamic이다(값으로 시작하는
+  경로 `'$p/items'`도 같다). 테스트를
+  제외한 출력에서는 테스트 파일의 쓰기를 보지 않는다. 미상 base 뒤 경로가 `/`로 시작하면 base, 상대면 dynamic과
   `ambiguous-base-join:`이다. 미상 base 뒤 `//`로 시작하는 경로는 base의 끝 `/`에 따라
   결과가 달라 모호하다. base URL에는 scheme 뒤 `:/`가 하나뿐이라고 가정한다.
 - retrofit.dart: 어떤 생성자 호출이 `baseUrl`을 넘기면(`Api(dio, baseUrl: …)`) 어노테이션
   base를 믿지 않는다.
 - `RequestOptions`의 `path`·`baseUrl`·`method`를 쓰거나 그 인자로 `copyWith`하는 코드가
   있으면(인터셉터 등, 생성 파일 제외) `url-rewrite-interceptors:`다. `baseUrl` 재작성은
-  리터럴 base를, `path` 재작성은 템플릿을(dynamic), `method` 재작성은 동사를
-  (`methodDynamic`) 버린다.
+  리터럴 base를, `path` 재작성은 템플릿을(dynamic, 다시 쓴 경로가 절대 URL일 수 있어
+  `channelPrefix`·`authority`도 싣지 않는다), `method` 재작성은 동사를(`methodDynamic`)
+  버린다. 테스트를 제외한 출력에서는 테스트 파일의 재작성을 세지 않는다.
 - 동사: package:http `Request`는 대문자 동사 리터럴만 동사다. dio는 대문자로 바꾼 값이
   동사면 동사다. 동사를 모르면 `methodDynamic: true`다.
 
@@ -89,7 +133,8 @@ Dart SDK `Uri` 동작(3.13.3 실행 확인): `Uri.parse`는 점 세그먼트를 
 - `name`: 함수·메서드 이름, 생성자면 생성자 이름이고 이름 없는 생성자는 `new`다.
 - 인자: `label`은 이름 붙은 인자, `index`는 작성 순서의 인자 위치(이름 붙은 인자 포함,
   그 자리가 이름 붙은 인자면 쓰지 않음)다. `methodEnum`은 enum 상수 이름과, 선언에 이름이
-  있는 static 상수를 case로 본다. 그 밖의 상수 문자열은 값이다.
+  있는 static `const`·`final` 필드를 case로 본다(다시 대입할 수 있는 static 필드는 값으로
+  읽고, 값을 모르면 `methodDynamic`이다). 그 밖의 상수 문자열은 값이다.
 - 선언된 래퍼 본문의 dynamic 호출은 내지 않는다(래퍼 호출 사실이 대신한다). 선언되지 않은
   함수가 매개변수(또는 그 속성)를 URL 앞머리로 흘려보내면 `http-wrapper-undeclared:`로 센다.
 
@@ -100,6 +145,7 @@ Dart SDK `Uri` 동작(3.13.3 실행 확인): `Uri.parse`는 점 세그먼트를 
 | `route-call-coverage:` | 호출 측 | 모델링하지 않은 API(dio `fetch`·`download`, dart:io `HttpClient`, chopper `ChopperClient` 직접 호출) 호출 수, 해석되지 않은 HTTP 클라이언트 패키지 import 수(pub get 필요) |
 | `ambiguous-base-join:` | 호출 측 | 미상 dio base 뒤 상대 경로 수 |
 | `url-rewrite-interceptors:` | 호출 측 | dio 요청을 다시 쓰는 위치 수 |
+| `route-value-budget:` | 호출 측 | 해석 상한을 넘어 dynamic으로 내린 URL 식 수 |
 | `http-wrapper-unresolved:` | 호출 측 | 호출이 0건인 dart 래퍼 선언(`wrappers[n]`) |
 | `http-wrapper-undeclared:` | 호출 측 | 선언되지 않은 래퍼 싱크 수 |
 | `generated-client-unscanned:` | 호출 측 | 서비스 선언(retrofit.dart·chopper) 없이 HTTP 호출을 담은 생성 파일 수 |
@@ -119,7 +165,7 @@ Dart SDK `Uri` 동작(3.13.3 실행 확인): `Uri.parse`는 점 세그먼트를 
 `test/index/route_conformance_test.dart`가 lock을 대조하고 `producer`·
 `producer:dartograph` 케이스를 모두 실행한다(모르는 규칙이면 실패): http-template 33,
 url-compose 41(`wrapper.location`은 실제 스캐너로), http-limitation-scope 27 — **101/101
-통과**. `producer:kartograph`(Spring)·`producer:openapi` 케이스는 서버 변환이라 적용하지
+통과**(`sql-relations` 14를 더하면 실행한 생산자 케이스는 115/115다). `producer:kartograph`(Spring)·`producer:openapi` 케이스는 서버 변환이라 적용하지
 않는다. 벡터의 `dio-concat` 결합은 dio 규칙으로 실행한다. `http-dispatch`의 생산자
 케이스(`dispatch.validate` 18)는 route-decl의 `order` 검증이라 route-decl을 내지 않는
 dartograph에는 적용하지 않고, 테스트가 그 분류만 고정한다. http-limitation-scope의

@@ -1,3 +1,8 @@
+## Unreleased
+
+- The CLI run has a time limit. The first (synchronous) load on POSIX runs the CLI under a `/bin/sh` watchdog that sends TERM after five minutes and KILL two seconds later, and reads stdout from a temporary file so a grandchild that keeps the pipe open cannot hang the analysis server; the background refresh uses the same limit. On Windows, where a synchronous run cannot be stopped, the first load runs in the background under that limit: the first analysis pass of a package has no dartograph diagnostics, and they appear from the next pass after the load finishes. The child's stdin is closed.
+- `cli_path` must be an absolute path or a bare command name. A relative path is rejected, and a bare name is looked up only in the absolute directories of `PATH`, so an executable of the same name inside the analyzed repository is not run.
+
 ## 0.1.1
 
 - Compatibility: the plugin runs `dead` and `dup` with `--incremental-user-cache` instead of `--incremental .dartograph/cache`, so the incremental fact cache lives in dartograph's per-user cache directory outside the package and a repository can no longer plant cache files that the plugin trusts. It needs a dartograph CLI newer than 0.16.2; with an older CLI both commands fail with a usage error and no diagnostics appear.
