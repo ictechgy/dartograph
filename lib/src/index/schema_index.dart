@@ -1110,18 +1110,33 @@ final class _TypeHierarchy {
     if (_declared[type]! > 1) return true;
     final below = _reach(type, _supers);
     for (final subtype in subtypes) {
-      for (final name in {subtype, ..._reach(subtype, _supers)}) {
-        if (name == type) continue;
+      final sites = {subtype, ..._reach(subtype, _supers)}..remove(type);
+      for (final name in sites) {
         if (_members[name]?.contains(member) ?? false) return true;
-        // 프로젝트 밖 mixin은 그 이름을 선언할 수 있다. [type]이 이미 깔고 있는
-        // mixin은 [type]의 필드보다 아래라 제외한다. 같은 이름의 선언이 프로젝트에
-        // 있어도 참조가 그 선언으로 풀리는지 확인한다 — `with ext.External`은
-        // 다른 패키지의 타입일 수 있다.
-        final unseen = _opaqueCandidates[name]?.any(
-          (reference) =>
-              !below.contains(reference.name) && !_isProjectType(reference),
-        );
-        if (unseen ?? false) return true;
+      }
+      // 프로젝트 밖 mixin은 그 이름을 선언할 수 있다. 따질 것은 mixin의 이름이
+      // 아니라 **적용한 자리**다. [type]의 상위 타입이 적용한 mixin은 [type]의
+      // 필드보다 아래라 제외하지만, 하위 타입 쪽 선언이 적용한 mixin은 [type]이
+      // 같은 이름을 이미 깔고 있어도 필드 위에 다시 놓인다 —
+      // `class B extends A with ext.External`의 `ext.External`은 `A`가 상속한
+      // 프로젝트의 `External`도, `A`가 먼저 적용한 같은 mixin도 아니다. 이름이
+      // 같은 선언이 여럿이면 어느 쪽이 상위 타입인지 모르므로 제외하지 않는다.
+      final pending = [
+        for (final name in sites)
+          if (!below.contains(name) || (_declared[name] ?? 0) > 1) name,
+      ];
+      final seen = <String>{};
+      while (pending.isNotEmpty) {
+        final site = pending.removeLast();
+        if (!seen.add(site)) continue;
+        for (final reference in _opaqueCandidates[site] ?? const []) {
+          // 참조가 프로젝트의 선언으로 풀리는지 확인한다 — 접두사가 있으면
+          // (`with ext.External`) 다른 패키지의 타입일 수 있다.
+          if (!_isProjectType(reference)) return true;
+          // 프로젝트의 별칭이면 이 자리에 그 대상이 적용된다. 별칭이 [type]
+          // 아래에도 쓰였더라도(`typedef T = ext.External`) 여기서는 위에 놓인다.
+          pending.add(reference.name);
+        }
       }
     }
     return false;

@@ -513,6 +513,73 @@ class F extends Direct with Unknown {}
       });
     });
 
+    test('상위 타입이 같은 이름을 이미 깔고 있어도 하위 타입의 새 적용은 본다', () async {
+      await write('pubspec.yaml', 'name: app\n');
+      await write('lib/a.dart', r"""
+import 'package:ext/ext.dart' as ext;
+import 'package:sqflite/sqflite.dart';
+
+// 이름만 같은 프로젝트 선언이다. 아래 `ext.External`은 다른 패키지의 mixin이다.
+class External {}
+
+typedef Renamed = ext.External;
+
+class OverLocal extends External {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class UnderLocal extends OverLocal with ext.External {}
+
+class Applied extends Object with ext.External {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class AppliedAgain extends Applied with ext.External {}
+
+class Aliased extends Object with Renamed {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class AliasedAgain extends Aliased with Renamed {}
+
+class Deep extends Object with ext.External {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class Middle extends Deep {}
+
+class DeepAgain extends Middle with ext.External {}
+
+// 대조군: mixin이 필드를 선언한 타입 아래에만 있으면 필드가 이긴다.
+class Once extends Object with ext.External {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class OnceChild extends Once {}
+
+class AliasedOnce extends Object with Renamed {
+  final table = 'people';
+  Future<void> run(Database db) => db.query(table);
+}
+
+class AliasedOnceChild extends AliasedOnce {}
+""");
+
+      expect(await channels(), {
+        'OverLocal.run': '~table',
+        'Applied.run': '~table',
+        'Aliased.run': '~table',
+        'Deep.run': '~table',
+        'Once.run': 'people',
+        'AliasedOnce.run': 'people',
+      });
+    });
+
     test('프로젝트의 선언으로 풀리는 mixin은 그 멤버만 본다', () async {
       await write('pubspec.yaml', 'name: app\n');
       await write('lib/base.dart', r"""
