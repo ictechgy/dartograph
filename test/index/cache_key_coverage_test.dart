@@ -375,6 +375,282 @@ class Local extends Base {
     });
   }
 
+  // 숨김 자리의 링크는 키가 열거하지 않는다. 가리키는 대상이 둘 다 키에 든
+  // 파일이어도 링크가 어느 쪽을 가리키는지는 키에 없다 — 대상만 바꾸면 키는
+  // 그대로인데 분석 결과가 달라진다.
+  for (final directoryLink in [false, true]) {
+    final kind = directoryLink ? 'directory' : 'file';
+    group('a hidden $kind link whose targets are both in the key', () {
+      const limitation = 'cache-external-imports:';
+      const ping = 'project:lib/src/x.dart::Local.ping';
+      const plain = 'class Base {}\n';
+      const withPing = 'class Base {\n  void ping() {}\n}\n';
+
+      Future<void> point(String target) async {
+        final link = Link(
+          directoryLink
+              ? '${sandbox.path}/app/lib/src/.generated'
+              : '${sandbox.path}/app/lib/src/.generated/base.dart',
+        );
+        if (FileSystemEntity.typeSync(link.path, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+          await link.delete();
+        }
+        await link.parent.create(recursive: true);
+        await link.create(target);
+      }
+
+      Future<void> pointAtPlain() => point(directoryLink ? 'a' : '../a.dart');
+      Future<void> pointAtPing() => point(directoryLink ? 'b' : '../b.dart');
+
+      setUp(() async {
+        await write('app/pubspec.yaml', 'name: demo\n');
+        if (directoryLink) {
+          await write('app/lib/src/a/base.dart', plain);
+          await write('app/lib/src/b/base.dart', withPing);
+        } else {
+          await write('app/lib/src/a.dart', plain);
+          await write('app/lib/src/b.dart', withPing);
+        }
+        await pointAtPlain();
+        await write('app/lib/src/x.dart', '''
+import '.generated/base.dart';
+
+class Local extends Base {
+  void ping() {}
+}
+''');
+      });
+
+      test('is outside the key, so the result is not cached', () async {
+        final root = '${sandbox.path}/app';
+        final capture = await captureAnalysisInputs(root);
+        expect(
+          capture.projectFiles.keys,
+          isNot(contains('lib/src/.generated/base.dart')),
+        );
+        final cache = _MemoryCache();
+        final index = AnalyzerGraphIndex(cache: cache);
+
+        final first = await index.index(root);
+        expect(first.retentionRoots[ping], isNull);
+        expect(
+          first.limitationDetails.where((line) => line.startsWith(limitation)),
+          hasLength(1),
+        );
+        expect(cache.writes, 0);
+
+        await pointAtPing();
+        final second = await index.index(root);
+
+        expect(second.retentionRoots[ping], RetentionReason.overrideContract);
+        expect(second.retentionRoots, (await fresh(root)).retentionRoots);
+      });
+
+      test('is read again on every incremental run', () async {
+        final root = '${sandbox.path}/app';
+        final cache = IncrementalCache('${sandbox.path}/facts');
+
+        final first = await AnalyzerGraphIndex(incremental: cache).index(root);
+        expect(first.retentionRoots[ping], isNull);
+
+        await pointAtPing();
+        final second = await AnalyzerGraphIndex(incremental: cache).index(root);
+
+        expect(second.retentionRoots[ping], RetentionReason.overrideContract);
+        expect(second.retentionRoots, (await fresh(root)).retentionRoots);
+        expect(
+          second.limitationDetails.where((line) => line.startsWith(limitation)),
+          hasLength(1),
+        );
+      });
+    });
+  }
+
+  test('a visible link to a file in the key keeps caching', () async {
+    // 보이는 자리의 링크는 그 경로로 열거되고 내용이 키에 든다(대조군).
+    await write('app/pubspec.yaml', 'name: demo\n');
+    await write('app/lib/src/a.dart', 'class Base {}\n');
+    await write('app/lib/src/b.dart', 'class Base {\n  void ping() {}\n}\n');
+    final link = Link('${sandbox.path}/app/lib/src/base.dart');
+    await link.create('a.dart');
+    await write('app/lib/src/x.dart', '''
+import 'base.dart';
+
+class Local extends Base {
+  void ping() {}
+}
+''');
+    const ping = 'project:lib/src/x.dart::Local.ping';
+    final root = '${sandbox.path}/app';
+    final cache = _MemoryCache();
+    final index = AnalyzerGraphIndex(cache: cache);
+
+    final first = await index.index(root);
+    expect(first.retentionRoots[ping], isNull);
+    expect(
+      first.limitationDetails.where(
+        (line) => line.startsWith('cache-external-imports:'),
+      ),
+      isEmpty,
+    );
+    expect(cache.writes, greaterThan(0));
+
+    await link.delete();
+    await link.create('b.dart');
+    final second = await index.index(root);
+
+    expect(second.retentionRoots[ping], RetentionReason.overrideContract);
+    expect(second.retentionRoots, (await fresh(root)).retentionRoots);
+  });
+
+  // 로컬 경로 의존의 `package:` 파일도 키가 열거한 파일이어야 한다. 키는 의존의
+  // 라이브러리 디렉터리를 순회하지만 `.dart_tool` 같은 자리는 건너뛴다.
+  for (final (name, files, import) in [
+    (
+      'imported directly',
+      {'lib/.dart_tool/m.g.dart': 'class Base {}\n'},
+      'package:dep/.dart_tool/m.g.dart',
+    ),
+    (
+      're-exported by its barrel',
+      {
+        'lib/.dart_tool/m.g.dart': 'class Base {}\n',
+        'lib/barrel.dart': "export '.dart_tool/m.g.dart';\n",
+      },
+      'package:dep/barrel.dart',
+    ),
+    (
+      'that is a part of its barrel',
+      {
+        'lib/.dart_tool/m.g.dart':
+            "part of '../barrel.dart';\n\nclass Base {}\n",
+        'lib/barrel.dart': "part '.dart_tool/m.g.dart';\n",
+      },
+      'package:dep/barrel.dart',
+    ),
+  ]) {
+    group('a file of a local dependency outside the enumeration, $name', () {
+      const limitation = 'cache-external-imports: 1 file(s) read through';
+      const ping = 'package:app/src/x.dart::Local.ping';
+
+      setUp(() async {
+        await write('app/pubspec.yaml', 'name: app\n');
+        await write('app/.dart_tool/package_config.json', '''
+{"configVersion": 2, "packages": [
+  {"name": "app", "rootUri": "../", "packageUri": "lib/", "languageVersion": "3.11"},
+  {"name": "dep", "rootUri": "../../dep/", "packageUri": "lib/", "languageVersion": "3.11"}
+]}
+''');
+        await write('dep/pubspec.yaml', 'name: dep\n');
+        for (final MapEntry(key: path, value: content) in files.entries) {
+          await write('dep/$path', content);
+        }
+        await write('app/lib/src/x.dart', '''
+import '$import';
+
+class Local extends Base {
+  void ping() {}
+}
+''');
+      });
+
+      Future<void> addPing() => write(
+        'dep/lib/.dart_tool/m.g.dart',
+        files['lib/.dart_tool/m.g.dart']!.replaceFirst(
+          'class Base {}',
+          'class Base {\n  void ping() {}\n}',
+        ),
+      );
+
+      test('is reported and the result is not written to the cache', () async {
+        final root = '${sandbox.path}/app';
+        final cache = _MemoryCache();
+        final index = AnalyzerGraphIndex(cache: cache);
+
+        final first = await index.index(root);
+        expect(first.retentionRoots[ping], isNull);
+        expect(
+          first.limitationDetails.where((line) => line.startsWith(limitation)),
+          hasLength(1),
+        );
+        expect(cache.writes, 0);
+
+        await addPing();
+        final second = await index.index(root);
+
+        expect(second.retentionRoots[ping], RetentionReason.overrideContract);
+        expect(second.retentionRoots, (await fresh(root)).retentionRoots);
+      });
+
+      test('is analyzed again on every incremental run', () async {
+        final root = '${sandbox.path}/app';
+        final cache = IncrementalCache('${sandbox.path}/facts');
+
+        final first = await AnalyzerGraphIndex(incremental: cache).index(root);
+        expect(first.retentionRoots[ping], isNull);
+
+        await addPing();
+        final second = await AnalyzerGraphIndex(incremental: cache).index(root);
+
+        expect(second.retentionRoots[ping], RetentionReason.overrideContract);
+        expect(second.retentionRoots, (await fresh(root)).retentionRoots);
+        expect(
+          second.limitationDetails.where((line) => line.startsWith(limitation)),
+          hasLength(1),
+        );
+      });
+    });
+  }
+
+  test(
+    'a local dependency reached through a linked root keeps caching',
+    () async {
+      // rootUri가 링크를 거쳐도 그 라이브러리 디렉터리의 파일은 키에 든다(대조군).
+      await write('app/pubspec.yaml', 'name: app\n');
+      await write('app/.dart_tool/package_config.json', '''
+{"configVersion": 2, "packages": [
+  {"name": "app", "rootUri": "../", "packageUri": "lib/", "languageVersion": "3.11"},
+  {"name": "dep", "rootUri": "../../linked/", "packageUri": "lib/", "languageVersion": "3.11"}
+]}
+''');
+      await write('real/pubspec.yaml', 'name: dep\n');
+      await write('real/lib/barrel.dart', "export 'src/base.dart';\n");
+      await write('real/lib/src/base.dart', 'class Base {}\n');
+      await Link('${sandbox.path}/linked').create('real');
+      await write('app/lib/src/x.dart', '''
+import 'package:dep/barrel.dart';
+
+class Local extends Base {
+  void ping() {}
+}
+''');
+      const ping = 'package:app/src/x.dart::Local.ping';
+      final root = '${sandbox.path}/app';
+      final cache = _MemoryCache();
+      final index = AnalyzerGraphIndex(cache: cache);
+
+      final first = await index.index(root);
+      expect(first.retentionRoots[ping], isNull);
+      expect(
+        first.limitationDetails.where(
+          (line) => line.startsWith('cache-external-imports:'),
+        ),
+        isEmpty,
+      );
+      expect(cache.writes, greaterThan(0));
+
+      await write(
+        'real/lib/src/base.dart',
+        'class Base {\n  void ping() {}\n}\n',
+      );
+      final second = await index.index(root);
+
+      expect(second.retentionRoots[ping], RetentionReason.overrideContract);
+      expect(second.retentionRoots, (await fresh(root)).retentionRoots);
+    },
+  );
+
   group('the build directory of a package nested in a source directory', () {
     setUp(() async {
       await write('app/pubspec.yaml', 'name: demo\n');

@@ -1105,7 +1105,8 @@ Future<_UnitFacts?> _resolveUnitFacts({
 /// 지시문 문자열을 같은 규칙으로 정규화해 두면 파일이 나타나는 순간 역방향
 /// 폐쇄가 참조하는 쪽을 무효화한다.
 ///
-/// 루트 밖 대상(의존 패키지)은 세지 않는다. 그 내용은 설정 지문이 덮는다.
+/// 루트 밖 대상(의존 패키지)은 의존으로 세지 않는다. 그 내용은 설정 지문이 덮는다 —
+/// 덮지 못하는 파일은 키 밖 입력으로 센다([_KeyCoverage]).
 ({Set<String> dependencies, Set<String> uncachedInputs}) _libraryDependencies(
   String root,
   LibraryElement library,
@@ -1124,9 +1125,13 @@ Future<_UnitFacts?> _resolveUnitFacts({
   void addFile(String fullName, {required bool fileScheme}) {
     final path = _relativeSourcePath(fullName, root);
     if (path == null) {
-      // 루트 밖 `file:` 파일은 캐시 키가 열거하지 않는다(package config가 가리키는
-      // 의존 패키지는 `package:` 스킴이고 키가 그 내용을 덮는다).
-      if (fileScheme) uncachedInputs.add(_inputIdentity(fullName));
+      // 루트 밖 `file:` 파일은 캐시 키가 열거하지 않는다. package config가 가리키는
+      // 의존 패키지의 `package:` 파일은 키가 그 라이브러리 디렉터리를 순회해 덮지만,
+      // 순회가 건너뛰는 자리(`package:dep/.dart_tool/m.g.dart`)의 파일은 키에 없다 —
+      // 루트 안 파일과 같이 열거 결과와 대조한다.
+      if (fileScheme || !keyCoverage.covers(fullName, fileScheme: false)) {
+        uncachedInputs.add(_inputIdentity(fullName));
+      }
       return;
     }
     dependencies.add(path);
@@ -1148,7 +1153,7 @@ Future<_UnitFacts?> _resolveUnitFacts({
       // import·export·part할 수 있다. 키는 의존 패키지의 라이브러리 디렉터리만
       // 덮으므로, 그 너머의 파일을 읽은 유닛도 키 밖 입력을 읽은 것이다.
       if (!visited.add(target)) return;
-      final reach = _externalReach(target, root);
+      final reach = _externalReach(target, root, keyCoverage);
       uncachedInputs.addAll(reach.uncachedInputs);
       // 루트 밖 라이브러리가 되돌아와 읽는 루트 안 라이브러리도 이 유닛의 의존이다.
       reach.rootLibraries.forEach(addLibrary);
@@ -1232,12 +1237,17 @@ const _ExternalReach _noExternalReach = (
 /// [root] 밖 라이브러리 [entry]에서 루트 밖 라이브러리의 import·export·part를
 /// 따라 닿는 입력이다.
 ///
-/// 캐시 키는 package config가 가리키는 의존 패키지의 라이브러리 디렉터리를 덮는다
-/// (`package:` URI의 파일). 그 밖의 파일 — 의존 패키지가 상대 경로로 읽는 `file:`
-/// 라이브러리와 part(`export '../../shared/base.dart'`) — 은 키에 없다. `dart:`
+/// 캐시 키는 package config가 가리키는 의존 패키지의 라이브러리 디렉터리를 순회해
+/// 덮는다(`package:` URI의 파일). 그 밖의 파일 — 의존 패키지가 상대 경로로 읽는
+/// `file:` 라이브러리와 part(`export '../../shared/base.dart'`), 순회가 건너뛰는
+/// 자리의 `package:` 파일(`export '.dart_tool/m.g.dart'`) — 은 키에 없다. `dart:`
 /// 라이브러리는 SDK 신원이 덮는다. 루트 안 라이브러리는 걷지 않고 돌려준다
 /// (호출자의 의존 수집이 맡는다).
-_ExternalReach _externalReach(LibraryElement entry, String root) {
+_ExternalReach _externalReach(
+  LibraryElement entry,
+  String root,
+  _KeyCoverage keyCoverage,
+) {
   if (_externalClean[entry] ?? false) return _noExternalReach;
   final known = _externalReaches[entry];
   if (known != null) return known;
@@ -1249,8 +1259,11 @@ _ExternalReach _externalReach(LibraryElement entry, String root) {
     final current = pending.removeLast();
     for (final fragment in current.fragments) {
       final source = fragment.source;
-      if (source.uri.scheme == 'file' &&
-          _relativeSourcePath(source.fullName, root) == null) {
+      // 루트 밖 `file:` 파일은 키에 없다. `package:` 파일(재수출한 라이브러리와
+      // 그 part)은 키가 열거한 파일이거나 내용이 고정된 의존이어야 한다.
+      if (_relativeSourcePath(source.fullName, root) == null &&
+          (source.uri.scheme == 'file' ||
+              !keyCoverage.covers(source.fullName, fileScheme: false))) {
         uncachedInputs.add(_inputIdentity(source.fullName));
       }
       for (final target in [
@@ -1292,51 +1305,93 @@ String _inputIdentity(String path) =>
 /// analyzer는 import·export·part를 따라 열거가 건너뛴 자리(숨김 디렉터리, 소스
 /// 디렉터리 밖의 `build`, 제외 디렉터리)의 파일도 읽는다. 어느 파일이 키에 들었는지는
 /// 경로 모양으로 추정하지 않고 열거 결과에서 찾는다.
+///
+/// 기준은 analyzer가 **읽은 경로**다. 링크를 다 푼 실제 파일이 키에 들었는지만
+/// 보면, 키에 없는 링크(`lib/src/.generated/base.dart -> ../a.dart`)가 가리키는
+/// 대상을 키에 든 다른 파일로 바꿔도 키가 그대로다. 그래서 읽은 경로가 열거된
+/// 경로이거나, 그 경로의 디렉터리가 열거된 디렉터리에 닿기까지 거치는 링크가 모두
+/// 키에 든 대응일 때만 덮였다고 본다. 마지막 구성 요소(파일 링크)는 풀지 않는다 —
+/// 열거된 자리의 파일 링크는 그 경로로 내용이 해시된다.
 final class _KeyCoverage {
-  _KeyCoverage(Iterable<File> files)
-    : _files = {for (final file in files) p.normalize(file.absolute.path)};
+  /// [files]는 키가 열거한 파일이다. [anchors]는 실제 디렉터리와의 대응이 키에 든
+  /// 디렉터리 경로다: 분석 루트, package config가 가리키는 의존 패키지의 라이브러리
+  /// 디렉터리(설정 바이트와 그 아래 파일의 실제 경로가 키에 든다), 같은 디렉터리를
+  /// 다시 가리켜 건너뛴 링크(경로와 대상이 키에 든다).
+  _KeyCoverage(Iterable<File> files, {Iterable<String> anchors = const []})
+    : _files = {for (final file in files) p.normalize(file.absolute.path)},
+      _anchors = [
+        for (final anchor in anchors) p.normalize(p.absolute(anchor)),
+      ];
 
   final Set<String> _files;
+  final List<String> _anchors;
 
-  /// 링크를 푼 열거 경로다(처음 필요할 때 만든다).
-  Set<String>? _resolvedFiles;
+  /// 열거한 파일을 (실제 디렉터리, 파일 이름)으로 적은 것이다(처음 필요할 때
+  /// 만든다). 의존 패키지는 실제 경로로 열거하고 analyzer는 package config에 적힌
+  /// 경로로 읽으므로(macOS의 `/var`와 `/private/var`), 디렉터리는 실제 경로로 맞춘다.
+  Set<String>? _entries;
+
+  final _canonicalDirectories = <String, String?>{};
 
   /// 디렉터리가 내용 고정 의존(pub cache) 아래인지의 메모다.
   final _contentLocked = <String, bool>{};
+
+  final _answers = <String, bool>{};
 
   /// analyzer가 읽은 [fullName]을 키가 덮는지다.
   ///
   /// [fileScheme]이 아닌(`package:`) 파일은 pub cache 아래면 rootUri가 내용
   /// 지문이다 — 키가 그 파일을 하나씩 해시하지 않아도 버전이 바뀌면 경로가 바뀐다.
-  bool covers(String fullName, {required bool fileScheme}) {
-    final path = p.normalize(fullName);
+  bool covers(String fullName, {required bool fileScheme}) =>
+      _answers['${fileScheme ? 'f' : 'p'}$fullName'] ??= _covers(
+        p.normalize(p.absolute(fullName)),
+        fileScheme,
+      );
+
+  bool _covers(String path, bool fileScheme) {
     if (_files.contains(path)) return true;
-    final String resolved;
-    try {
-      resolved = File(path).resolveSymbolicLinksSync();
-    } on FileSystemException {
-      // 없는 파일은 열거에도 없다.
-      return false;
+    final directory = p.dirname(path);
+    // 없는 디렉터리의 파일은 열거에도 없다.
+    final canonical = _canonical(directory);
+    if (canonical == null) return false;
+    final locked =
+        !fileScheme &&
+        (_contentLocked[canonical] ??= isContentLockedDependency(canonical));
+    if (!locked) {
+      final entries = _entries ??= {
+        for (final file in _files)
+          if (_canonical(p.dirname(file)) case final parent?)
+            p.join(parent, p.basename(file)),
+      };
+      if (!entries.contains(p.join(canonical, p.basename(path)))) return false;
     }
-    if (!fileScheme &&
-        (_contentLocked[p.dirname(resolved)] ??= isContentLockedDependency(
-          resolved,
-        ))) {
-      return true;
+    // 읽은 경로의 디렉터리가 그 실제 디렉터리에 닿는 길이 키에 든 대응뿐인지 본다.
+    // 대응이 키에 든 디렉터리 아래로는 링크가 없어야 한다 — 숨김 디렉터리 링크
+    // (`lib/src/.generated -> a`)처럼 열거가 지나지 않은 링크는 키에 없다.
+    for (final anchor in _anchors) {
+      if (!p.equals(anchor, directory) && !p.isWithin(anchor, directory)) {
+        continue;
+      }
+      final base = _canonical(anchor);
+      if (base != null &&
+          p.equals(
+            p.normalize(p.join(base, p.relative(directory, from: anchor))),
+            canonical,
+          )) {
+        return true;
+      }
     }
-    // 링크를 거친 경로와 열거 경로는 표기가 다를 수 있다 — 실제 경로로 대조한다.
-    return (_resolvedFiles ??= {
-      for (final file in _files) _resolvedPath(file),
-    }).contains(resolved);
+    return false;
   }
 
-  static String _resolvedPath(String path) {
-    try {
-      return File(path).resolveSymbolicLinksSync();
-    } on FileSystemException {
-      return path;
-    }
-  }
+  String? _canonical(String directory) =>
+      _canonicalDirectories.putIfAbsent(directory, () {
+        try {
+          return Directory(directory).resolveSymbolicLinksSync();
+        } on FileSystemException {
+          return null;
+        }
+      });
 }
 
 /// [root]의 캐시 키 열거로 [_KeyCoverage]를 만든다.
@@ -1345,8 +1400,23 @@ final class _KeyCoverage {
 /// 대상) 키도 계산되지 않는다 — 어떤 파일도 덮였다고 증명하지 못한다. 장치·FIFO와
 /// 상한 초과([FormatException])는 다른 열거 경로와 같이 분석 실패로 전파한다.
 Future<_KeyCoverage> _keyCoverage(String root) async {
+  // 키 계산과 같은 방식으로 순회한다 — 건너뛴 중복 링크도 같아야 한다.
+  final linkedDirectories = LinkedDirectoryVisits();
+  final packageLibraries = <String>{};
   try {
-    return _KeyCoverage(await _analysisInputFiles(root));
+    final files = await _analysisInputFiles(
+      root,
+      linkedDirectories: linkedDirectories,
+      packageLibraries: packageLibraries,
+    );
+    return _KeyCoverage(
+      files,
+      anchors: [
+        root,
+        ...packageLibraries,
+        for (final skipped in linkedDirectories.skipped) skipped.path,
+      ],
+    );
   } on FileSystemException {
     return _KeyCoverage(const []);
   }
@@ -3502,8 +3572,12 @@ const _cacheSchemaVersion = 9;
 // (v45). v44는 경로 중간의 소스 디렉터리 이름으로 포함 여부를 추정해, 열거가
 // 건너뛴 자리의 파일(`tool/lib/build/.generated/`, `lib/.dart_tool/`)을 읽은 결과를
 // 캐시에 썼다 — 그 결과와 유닛 사실은 다시 쓰지 않는다.
+// 키 대조의 기준이 analyzer가 읽은 경로로 바뀐다(v46). v45는 링크를 다 푼 실제
+// 파일이 키에 들었는지만 보아, 키에 없는 링크의 대상을 키에 든 다른 파일로 바꾼
+// 뒤에도 낡은 결과를 재사용했다. 로컬 경로 의존의 `package:` 파일도 열거 결과와
+// 대조한다 — v45는 루트 밖 `package:` 파일을 모두 덮였다고 보았다.
 const _cacheIdentity =
-    'dartograph-analysis-$toolVersion-cache-v45-enumerated-key-coverage';
+    'dartograph-analysis-$toolVersion-cache-v46-read-path-key-coverage';
 
 /// 캐시 키를 계산하지 않는 경로에서 analyzer보다 먼저 분석 입력을 열거한다.
 ///
@@ -3629,10 +3703,15 @@ Future<String> _analysisCacheKey(
 ///
 /// [linkedDirectories]를 주면 루트 순회가 그 기록을 쓴다. 의존 패키지의 `lib/`
 /// 순회는 분석 단위가 아니어서 따로 기록한다.
+///
+/// [packageLibraries]를 주면 package config가 가리키는 패키지의 라이브러리 디렉터리를
+/// 설정에 적힌 경로 그대로(링크를 풀지 않고) 담는다 — analyzer가 `package:` 파일을
+/// 읽는 경로다.
 Future<List<File>> _analysisInputFiles(
   String root, {
   Set<String>? linkEscapes,
   LinkedDirectoryVisits? linkedDirectories,
+  Set<String>? packageLibraries,
 }) async {
   final files = <String, File>{};
 
@@ -3701,6 +3780,7 @@ Future<List<File>> _analysisInputFiles(
         // 디렉터리가 다시 생기면 그 pubspec·lib가 더해져 키가 바뀐다.
         continue;
       }
+      packageLibraries?.add(package.library);
       if (p.equals(dependencyRoot.path, packageRoot.path)) continue;
       addFile(File(p.join(dependencyRoot.path, 'pubspec.yaml')));
       addFile(File(p.join(dependencyRoot.path, 'analysis_options.yaml')));

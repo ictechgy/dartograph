@@ -146,6 +146,81 @@ void main() {
     });
   }
 
+  test('a hidden link retargeted between two compared files is reported as '
+      'not compared', () async {
+    for (final root in [before, current]) {
+      write(root, 'lib/api.dart', 'int api() => 1;\n');
+      write(root, 'lib/src/a.dart', 'class Base {}\n');
+      write(root, 'lib/src/b.dart', 'class Base {\n  void ping() {}\n}\n');
+      write(
+        root,
+        'lib/src/x.dart',
+        "import '.generated/base.dart';\n\n"
+            'class Local extends Base {\n  void ping() {}\n}\n',
+      );
+      Directory(p.join(root.path, 'lib/src/.generated')).createSync();
+    }
+    Link(
+      p.join(before.path, 'lib/src/.generated/base.dart'),
+    ).createSync('../a.dart');
+    Link(
+      p.join(current.path, 'lib/src/.generated/base.dart'),
+    ).createSync('../b.dart');
+    final result = await impact();
+    expect(result['changes'], isEmpty);
+    expect(
+      (result['limitations'] as List).where(
+        (line) => (line as String).startsWith('external-inputs-not-compared:'),
+      ),
+      hasLength(1),
+    );
+  });
+
+  test('a change in a local dependency file outside the enumeration is '
+      'reported as not compared', () async {
+    String side(String name, String base) {
+      void put(String path, String content) =>
+          File(p.join(workspace.path, name, path))
+            ..createSync(recursive: true)
+            ..writeAsStringSync(content);
+      put('app/pubspec.yaml', 'name: app\nenvironment:\n  sdk: ^3.11.0\n');
+      put('app/.dart_tool/package_config.json', '''
+{"configVersion": 2, "packages": [
+  {"name": "app", "rootUri": "../", "packageUri": "lib/", "languageVersion": "3.11"},
+  {"name": "dep", "rootUri": "../../dep/", "packageUri": "lib/", "languageVersion": "3.11"}
+]}
+''');
+      put('dep/pubspec.yaml', 'name: dep\n');
+      put('dep/lib/barrel.dart', "export '.dart_tool/m.g.dart';\n");
+      put('dep/lib/.dart_tool/m.g.dart', base);
+      put(
+        'app/lib/src/x.dart',
+        "import 'package:dep/barrel.dart';\n\n"
+            'class Local extends Base {\n  void ping() {}\n}\n',
+      );
+      return p.join(workspace.path, name, 'app');
+    }
+
+    final old = side('old', 'class Base {}\n');
+    final now = side('now', 'class Base {\n  void ping() {}\n}\n');
+    final output = StringBuffer();
+    final error = StringBuffer();
+    final status = await runDartograph(
+      ['impact', '--before', old, '--format', 'json', now],
+      output: output,
+      error: error,
+    );
+    expect(status, 0, reason: error.toString());
+    final result = jsonDecode(output.toString()) as Map<String, Object?>;
+    expect(result['changes'], isEmpty);
+    expect(
+      (result['limitations'] as List).where(
+        (line) => (line as String).startsWith('external-inputs-not-compared:'),
+      ),
+      hasLength(1),
+    );
+  });
+
   test('a snapshot reading a file outside the compared set says so', () async {
     write(current, 'lib/api.dart', 'int api() => 1;\n');
     File(

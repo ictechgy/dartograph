@@ -445,7 +445,10 @@ Limitations:
   The `build/` directory of a package nested in a source directory (next to
   `example/pubspec.yaml`) is build output too. A file is covered when the key
   enumerated it, whatever its path looks like: `lib/.dart_tool/` and
-  `tool/lib/build/.generated/` are outside the key.
+  `tool/lib/build/.generated/` are outside the key. The key is matched against
+  the path that was read: a link in such a place is outside the key even when it
+  points at an enumerated file, and so is a file of a local path dependency in a
+  directory the enumeration skips (`package:dep/.dart_tool/…`).
 - Symbolic links inside the project are followed like the analyzer does, but a
   directory reached through links is read only once. When several link paths
   resolve to the same directory, only the first in name order is analyzed; a
