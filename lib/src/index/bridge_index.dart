@@ -560,16 +560,44 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
 
   @override
   void visitBlock(Block node) {
+    _visitLexicalScope(() {
+      _declareLocalFunctions(node.statements);
+      super.visitBlock(node);
+    });
+  }
+
+  /// 선언·문자열 상수·지역 채널의 스코프 하나를 열고 [visit]를 돈 뒤 닫는다.
+  void _visitLexicalScope(void Function() visit) {
     _pushScope();
     try {
-      for (final statement in node.statements) {
-        if (statement is FunctionDeclarationStatement) {
-          _declare(statement.functionDeclaration.name.lexeme);
-        }
-      }
-      super.visitBlock(node);
+      visit();
     } finally {
       _popScope();
+    }
+  }
+
+  /// 지역 함수는 같은 문장 목록의 앞쪽에서도 보인다.
+  void _declareLocalFunctions(List<Statement> statements) {
+    for (final statement in statements) {
+      if (statement is FunctionDeclarationStatement) {
+        _declare(statement.functionDeclaration.name.lexeme);
+      }
+    }
+  }
+
+  /// 블록이 아닌 자리의 선언문(`if (flag) const name = 'inner';`)은 그 문장만의
+  /// 블록에 든 것과 같다 — 선언한 이름과 상수가 뒤 문장에 남지 않는다. 블록과
+  /// case 본문의 선언문은 그 스코프([visitBlock], [visitSwitchStatement])에 든다.
+  @override
+  void visitVariableDeclarationStatement(VariableDeclarationStatement node) {
+    AstNode? container = node.parent;
+    while (container is LabeledStatement) {
+      container = container.parent;
+    }
+    if (container is Block || container is SwitchMember) {
+      super.visitVariableDeclarationStatement(node);
+    } else {
+      _visitLexicalScope(() => super.visitVariableDeclarationStatement(node));
     }
   }
 
@@ -866,10 +894,25 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
     _forgetEffectsOf([
       for (final member in node.cases) ?member.guardedPattern.whenClause,
     ]);
-    // 식은 빠짐없이 arm 하나를 고른다 — 어느 arm도 돌지 않는 경로는 없다.
+    // 식은 빠짐없이 arm 하나를 고른다 — 어느 arm도 돌지 않는 경로는 없다. arm의
+    // 패턴 변수는 그 arm에서만 보인다.
     _visitAlternatives([
-      for (final member in node.cases) () => member.accept(this),
+      for (final member in node.cases)
+        () => _visitLexicalScope(() => member.accept(this)),
     ], mayRunNone: false);
+  }
+
+  /// `{?key: value}`는 키를 먼저 계산하고, 키가 null이면 값 식을 계산하지 않는다
+  /// — 값 식의 대입은 실행되지 않았을 수 있다. `{key: ?value}`와 list·set의
+  /// `?식`은 식을 늘 계산한다.
+  @override
+  void visitMapLiteralEntry(MapLiteralEntry node) {
+    if (node.keyQuestion == null) {
+      super.visitMapLiteralEntry(node);
+      return;
+    }
+    node.key.accept(this);
+    _visitAlternatives([() => node.value.accept(this)]);
   }
 
   /// collection `if`도 문장 `if`와 같이 한쪽만 실행된다.
@@ -1093,9 +1136,14 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
         if (member is SwitchPatternCase) ?member.guardedPattern.whenClause,
     ];
     _forgetEffectsOf(guards);
+    // case마다 스코프가 따로다. 본문에서 선언한 이름·상수와 패턴 변수는 그
+    // case에서만 보인다 — `case 1: const name = 'inner'; continue target;` 뒤의
+    // `target: case 2:`에서 `name`은 바깥 선언이다. 스코프를 닫으면 case 안에서
+    // 선언한 변수의 값은 버려지고, switch 밖에서 선언한 변수의 쓰기만 다음
+    // case와 switch 뒤로 합쳐진다.
     void visitMembers() => _visitAlternatives([
       for (final (index, member) in node.members.indexed)
-        () {
+        () => _visitLexicalScope(() {
           switch (member) {
             case SwitchPatternCase():
               member.guardedPattern.accept(this);
@@ -1103,6 +1151,7 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
               member.expression.accept(this);
             default:
           }
+          _declareLocalFunctions(member.statements);
           // 여기가 본문의 시작이다. 이 case의 guard가 참이어서 오는 길 말고도
           // 들어오는 길이 있으면 그 길들의 상태를 여기서 합친다 — guard 앞이
           // 아니다. `continue 라벨`은 패턴도 guard도 거치지 않고 본문으로 뛰고,
@@ -1114,7 +1163,7 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
             _forgetEffectsOf(guards);
           }
           member.statements.accept(this);
-        },
+        }),
     ]);
     if (node.members.any((member) => member.labels.isNotEmpty)) {
       // `continue 라벨`은 한 case가 남긴 상태를 들고 라벨 붙은 case로 들어간다 —
