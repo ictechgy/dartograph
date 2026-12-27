@@ -300,6 +300,81 @@ class Local extends Base {
     });
   });
 
+  // 열거가 건너뛴 자리인데 경로 중간에 소스 디렉터리 이름(`lib`)이 있는 파일이다.
+  // 키에 들었는지는 열거 결과와 대조해야 안다.
+  for (final (name, generated, import) in [
+    (
+      'under a lib directory outside the source directories',
+      'tool/lib/build/.generated/m.g.dart',
+      '../../tool/lib/build/.generated/m.g.dart',
+    ),
+    (
+      'in a .dart_tool directory inside lib',
+      'lib/.dart_tool/m.g.dart',
+      '../.dart_tool/m.g.dart',
+    ),
+  ]) {
+    group('a generated file $name', () {
+      const limitation = 'cache-external-imports:';
+      const ping = 'project:lib/src/x.dart::Local.ping';
+
+      setUp(() async {
+        await write('app/pubspec.yaml', 'name: demo\n');
+        await write('app/$generated', 'class Base {}\n');
+        await write('app/lib/src/x.dart', '''
+import '$import';
+
+class Local extends Base {
+  void ping() {}
+}
+''');
+      });
+
+      Future<void> addPing() =>
+          write('app/$generated', 'class Base {\n  void ping() {}\n}\n');
+
+      test('is not in the key, so the result is not cached', () async {
+        final root = '${sandbox.path}/app';
+        final capture = await captureAnalysisInputs(root);
+        expect(capture.projectFiles.keys, isNot(contains(generated)));
+        final cache = _MemoryCache();
+        final index = AnalyzerGraphIndex(cache: cache);
+
+        final first = await index.index(root);
+        expect(first.retentionRoots[ping], isNull);
+        expect(
+          first.limitationDetails.where((line) => line.startsWith(limitation)),
+          hasLength(1),
+        );
+        expect(cache.writes, 0);
+
+        await addPing();
+        final second = await index.index(root);
+
+        expect(second.retentionRoots[ping], RetentionReason.overrideContract);
+        expect(second.retentionRoots, (await fresh(root)).retentionRoots);
+      });
+
+      test('is read again on every incremental run', () async {
+        final root = '${sandbox.path}/app';
+        final cache = IncrementalCache('${sandbox.path}/facts');
+
+        final first = await AnalyzerGraphIndex(incremental: cache).index(root);
+        expect(first.retentionRoots[ping], isNull);
+
+        await addPing();
+        final second = await AnalyzerGraphIndex(incremental: cache).index(root);
+
+        expect(second.retentionRoots[ping], RetentionReason.overrideContract);
+        expect(second.retentionRoots, (await fresh(root)).retentionRoots);
+        expect(
+          second.limitationDetails.where((line) => line.startsWith(limitation)),
+          hasLength(1),
+        );
+      });
+    });
+  }
+
   group('the build directory of a package nested in a source directory', () {
     setUp(() async {
       await write('app/pubspec.yaml', 'name: demo\n');
@@ -342,6 +417,40 @@ final channel = MethodChannel('nested/source');
     test('is not scanned by bridges', () async {
       final channels = [
         for (final fact in indexBridges('${sandbox.path}/app').facts)
+          if (fact['kind'] == 'channel-create') fact['channel'],
+      ];
+
+      expect(channels, ['nested/source']);
+    });
+
+    test('is build output when the nested package is scanned itself', () async {
+      // 이름이 `example`이어도 pubspec이 있으면 패키지 루트다 — 부모에서 내려왔을
+      // 때와 같은 파일을 읽어야 한다.
+      final root = '${sandbox.path}/app/example';
+      final capture = await captureAnalysisInputs(root);
+
+      expect(capture.projectFiles, isNot(contains('build/out.dart')));
+      expect(capture.projectFiles, contains('lib/build/kept.dart'));
+      expect(
+        [
+          for (final fact in indexBridges(root).facts)
+            if (fact['kind'] == 'channel-create') fact['channel'],
+        ],
+        ['nested/source'],
+      );
+      final sources = {
+        for (final node in (await fresh(root)).graph.nodes.values)
+          ?node.sourceUri,
+      };
+      expect(sources, isNot(contains('project:build/out.dart')));
+    });
+
+    test('a source directory scanned on its own keeps its build', () async {
+      // pubspec이 없는 `lib`를 직접 스캔하면 그 안의 build는 소스다.
+      final channels = [
+        for (final fact in indexBridges(
+          '${sandbox.path}/app/example/lib',
+        ).facts)
           if (fact['kind'] == 'channel-create') fact['channel'],
       ];
 

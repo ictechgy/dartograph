@@ -487,6 +487,7 @@ final class AnalyzerGraphIndex {
       pubspecContent,
       workspace?.members ?? const [],
     );
+    final keyCoverage = await _keyCoverage(root);
     if (incremental == null) {
       final unitPathSet = {for (final path in unitPaths) p.normalize(path)};
       final facts = <String, _UnitFacts>{};
@@ -500,6 +501,7 @@ final class AnalyzerGraphIndex {
           entryLibraryPaths: entryLibraryPaths,
           memberRelPaths: memberRelPaths,
           unitPaths: unitPathSet,
+          keyCoverage: keyCoverage,
         );
         if (extracted == null) continue;
         facts[extracted.source] = extracted;
@@ -530,6 +532,7 @@ final class AnalyzerGraphIndex {
       root: root,
       collection: collection,
       unitPaths: unitPaths,
+      keyCoverage: keyCoverage,
       entryPoints: entryPoints,
       pubspecContent: pubspecContent,
       entryLibraryPaths: entryLibraryPaths,
@@ -554,6 +557,7 @@ final class AnalyzerGraphIndex {
     required String root,
     required AnalysisContextCollection collection,
     required List<String> unitPaths,
+    required _KeyCoverage keyCoverage,
     required Set<String>? entryPoints,
     required String? pubspecContent,
     required Set<String> entryLibraryPaths,
@@ -646,6 +650,7 @@ final class AnalyzerGraphIndex {
         entryLibraryPaths: entryLibraryPaths,
         memberRelPaths: memberRelPaths,
         unitPaths: unitPathSet,
+        keyCoverage: keyCoverage,
       );
       if (extracted != null) facts[extracted.source] = extracted;
     }
@@ -678,6 +683,7 @@ final class AnalyzerGraphIndex {
           entryLibraryPaths: entryLibraryPaths,
           memberRelPaths: memberRelPaths,
           unitPaths: unitPathSet,
+          keyCoverage: keyCoverage,
         );
         if (extracted == null) continue;
         facts[extracted.source] = extracted;
@@ -709,6 +715,7 @@ final class AnalyzerGraphIndex {
         entryLibraryPaths: entryLibraryPaths,
         memberRelPaths: memberRelPaths,
         unitPaths: unitPathSet,
+        keyCoverage: keyCoverage,
       );
       if (extracted != null) {
         facts[extracted.source] = extracted;
@@ -1006,6 +1013,7 @@ Future<_UnitFacts?> _resolveUnitFacts({
   required Set<String> entryLibraryPaths,
   required List<String> memberRelPaths,
   required Set<String> unitPaths,
+  required _KeyCoverage keyCoverage,
 }) async {
   final resolved = await _resolvedUnit(collection, path);
   if (resolved is! ResolvedUnitResult) return null;
@@ -1036,7 +1044,13 @@ Future<_UnitFacts?> _resolveUnitFacts({
   resolved.unit.accept(_RouteCollector(routeTables, routeUses));
   final unresolved = _UnresolvedInvocationVisitor();
   resolved.unit.accept(unresolved);
-  final dependencies = _libraryDependencies(root, library, resolved, unitPaths);
+  final dependencies = _libraryDependencies(
+    root,
+    library,
+    resolved,
+    unitPaths,
+    keyCoverage,
+  );
   return _UnitFacts(
     source: source,
     libraryId: _libraryId(library.uri, root),
@@ -1097,6 +1111,7 @@ Future<_UnitFacts?> _resolveUnitFacts({
   LibraryElement library,
   ResolvedUnitResult unit,
   Set<String> unitPaths,
+  _KeyCoverage keyCoverage,
 ) {
   final dependencies = <String>{};
   final uncachedInputs = <String>{};
@@ -1106,7 +1121,6 @@ Future<_UnitFacts?> _resolveUnitFacts({
   // barrel을 거쳐 쓰는 유닛도 다시 해석된다.
   final visited = <LibraryElement>{library};
   final pending = <LibraryElement>[];
-  final buildOutput = BuildOutputPaths(root);
   void addFile(String fullName, {required bool fileScheme}) {
     final path = _relativeSourcePath(fullName, root);
     if (path == null) {
@@ -1116,7 +1130,10 @@ Future<_UnitFacts?> _resolveUnitFacts({
       return;
     }
     dependencies.add(path);
-    if (_outsideKeyEnumeration(path, buildOutput, fileScheme: fileScheme)) {
+    // 루트 안 파일은 키가 실제로 열거한 파일과 대조한다. 경로 모양으로 추정하면
+    // (`tool/lib/build/.generated/`, `lib/.dart_tool/`) 열거가 건너뛴 파일을 덮였다고
+    // 잘못 본다.
+    if (!keyCoverage.covers(fullName, fileScheme: fileScheme)) {
       uncachedInputs.add(_inputIdentity(fullName));
     }
   }
@@ -1181,8 +1198,13 @@ Future<_UnitFacts?> _resolveUnitFacts({
     addFile(fragment.source.fullName, fileScheme: true);
   }
   if (host != null) dependencies.add(host);
-  // 이 유닛 자신은 키가 내용 해시로 덮는다(열거 밖이어도 증분 입력이 읽는다).
-  uncachedInputs.remove(_inputIdentity(unit.path));
+  // 이 유닛 자신도 키가 열거한 파일이어야 한다. 열거가 건너뛴 자리의 유닛
+  // (`lib/.dart_tool/m.g.dart`)은 고쳐도 전체 결과 캐시의 키가 그대로다.
+  if (keyCoverage.covers(unit.path, fileScheme: true)) {
+    uncachedInputs.remove(_inputIdentity(unit.path));
+  } else {
+    uncachedInputs.add(_inputIdentity(unit.path));
+  }
   return (dependencies: dependencies, uncachedInputs: uncachedInputs);
 }
 
@@ -1265,31 +1287,69 @@ _ExternalReach _externalReach(LibraryElement entry, String root) {
 String _inputIdentity(String path) =>
     sha256.convert(utf8.encode(p.normalize(path))).toString().substring(0, 16);
 
-/// 루트 안 [relative] 경로가 캐시 키 열거 밖인지다.
+/// 캐시 키가 실제로 열거한 파일([_analysisInputFiles])과 대조하는 판정이다.
 ///
-/// 키 열거는 숨김 디렉터리와 소스 디렉터리 밖의 `build`를 가지치기한다
-/// ([_analysisInputFiles]). analyzer는 그 안의 파일도 import를 따라 읽는다.
-/// [fileScheme]이 아닌(`package:`) 라이브러리는 package config가 가리키는 패키지의
-/// 파일이라 최상위 숨김 디렉터리(`.dart_tool/flutter_gen`) 아래여도 키의 의존
-/// 열거가 덮는다. 소스 디렉터리 안 숨김 디렉터리의 생성 파일은 키가 따로 더한다
-/// ([_addHiddenSourceFiles]). `build`가 산출물 자리인지는 순회와 같은 규칙
-/// ([buildOutput])으로 본다 — 소스 디렉터리 안 패키지 루트의 `build/`도 산출물이다.
-bool _outsideKeyEnumeration(
-  String relative,
-  BuildOutputPaths buildOutput, {
-  required bool fileScheme,
-}) {
-  if (buildOutput.contains(relative)) return fileScheme;
-  final segments = p.posix.split(relative);
-  var inSource = false;
-  for (final segment in segments.take(segments.length - 1)) {
-    if (segment.startsWith('.')) {
-      if (inSource) return !_isGenerated(relative);
-      return fileScheme;
+/// analyzer는 import·export·part를 따라 열거가 건너뛴 자리(숨김 디렉터리, 소스
+/// 디렉터리 밖의 `build`, 제외 디렉터리)의 파일도 읽는다. 어느 파일이 키에 들었는지는
+/// 경로 모양으로 추정하지 않고 열거 결과에서 찾는다.
+final class _KeyCoverage {
+  _KeyCoverage(Iterable<File> files)
+    : _files = {for (final file in files) p.normalize(file.absolute.path)};
+
+  final Set<String> _files;
+
+  /// 링크를 푼 열거 경로다(처음 필요할 때 만든다).
+  Set<String>? _resolvedFiles;
+
+  /// 디렉터리가 내용 고정 의존(pub cache) 아래인지의 메모다.
+  final _contentLocked = <String, bool>{};
+
+  /// analyzer가 읽은 [fullName]을 키가 덮는지다.
+  ///
+  /// [fileScheme]이 아닌(`package:`) 파일은 pub cache 아래면 rootUri가 내용
+  /// 지문이다 — 키가 그 파일을 하나씩 해시하지 않아도 버전이 바뀌면 경로가 바뀐다.
+  bool covers(String fullName, {required bool fileScheme}) {
+    final path = p.normalize(fullName);
+    if (_files.contains(path)) return true;
+    final String resolved;
+    try {
+      resolved = File(path).resolveSymbolicLinksSync();
+    } on FileSystemException {
+      // 없는 파일은 열거에도 없다.
+      return false;
     }
-    if (_sourceDirectories.contains(segment)) inSource = true;
+    if (!fileScheme &&
+        (_contentLocked[p.dirname(resolved)] ??= isContentLockedDependency(
+          resolved,
+        ))) {
+      return true;
+    }
+    // 링크를 거친 경로와 열거 경로는 표기가 다를 수 있다 — 실제 경로로 대조한다.
+    return (_resolvedFiles ??= {
+      for (final file in _files) _resolvedPath(file),
+    }).contains(resolved);
   }
-  return false;
+
+  static String _resolvedPath(String path) {
+    try {
+      return File(path).resolveSymbolicLinksSync();
+    } on FileSystemException {
+      return path;
+    }
+  }
+}
+
+/// [root]의 캐시 키 열거로 [_KeyCoverage]를 만든다.
+///
+/// 열거가 [FileSystemException]으로 멈추면(읽을 수 없는 디렉터리, 순회 중 사라진
+/// 대상) 키도 계산되지 않는다 — 어떤 파일도 덮였다고 증명하지 못한다. 장치·FIFO와
+/// 상한 초과([FormatException])는 다른 열거 경로와 같이 분석 실패로 전파한다.
+Future<_KeyCoverage> _keyCoverage(String root) async {
+  try {
+    return _KeyCoverage(await _analysisInputFiles(root));
+  } on FileSystemException {
+    return _KeyCoverage(const []);
+  }
 }
 
 /// 선택되지 않은 구성 URI도 실제 analyzer URI 변환기로 파일 경로에 귀속한다.
@@ -3438,8 +3498,12 @@ const _cacheSchemaVersion = 9;
 // 제네릭 함수 타입의 타입 매개변수 상한을 따르는 공개 API 폐쇄, 클래스만 고르는
 // 플러그인 진입점(유닛 사실의 `classes`), dynamic 복합 대입 한계가 더해진다(v44).
 // v43 캐시는 이 입력과 근거 없이 만든 결과다.
+// 유닛이 읽은 루트 안 파일과 유닛 자신을 키가 실제로 열거한 파일과 대조한다
+// (v45). v44는 경로 중간의 소스 디렉터리 이름으로 포함 여부를 추정해, 열거가
+// 건너뛴 자리의 파일(`tool/lib/build/.generated/`, `lib/.dart_tool/`)을 읽은 결과를
+// 캐시에 썼다 — 그 결과와 유닛 사실은 다시 쓰지 않는다.
 const _cacheIdentity =
-    'dartograph-analysis-$toolVersion-cache-v44-external-reach-plugin-classes';
+    'dartograph-analysis-$toolVersion-cache-v45-enumerated-key-coverage';
 
 /// 캐시 키를 계산하지 않는 경로에서 analyzer보다 먼저 분석 입력을 열거한다.
 ///

@@ -45,7 +45,7 @@ final class BuildOutputPaths {
   bool contains(String relative) {
     final segments = p.posix.split(relative);
     if (!segments.contains(buildOutputDirectoryName)) return false;
-    var inSource = false;
+    var inSource = startsInsideSourceDirectory(root);
     var directory = root;
     for (final segment in segments.take(segments.length - 1)) {
       if (segment == buildOutputDirectoryName && !inSource) return true;
@@ -56,6 +56,15 @@ final class BuildOutputPaths {
     return false;
   }
 }
+
+/// [directory]에서 순회를 시작할 때 그 자리가 이미 소스 디렉터리 안인지다.
+///
+/// 이름이 표준 소스 디렉터리여도 `pubspec.yaml`이 있으면 패키지 루트다 —
+/// `example` 패키지를 직접 스캔하면 `example/build/`는 그 패키지의 산출물이고,
+/// 부모 패키지에서 내려왔을 때([indexProjectFiles])와 같은 답이어야 한다.
+bool startsInsideSourceDirectory(String directory) =>
+    standardSourceDirectories.contains(p.basename(directory)) &&
+    !FileSystemEntity.isFileSync(p.join(directory, 'pubspec.yaml'));
 
 /// 그래프가 분석 단위를 고르는 패키지 표준 소스 디렉터리다.
 const standardSourceDirectories = {
@@ -234,7 +243,8 @@ String skippedLinkedDirectoriesLimitation(int count) =>
 ///
 /// [insideSourceDirectory]는 [directory]가 이미 표준 소스 디렉터리 안인지다
 /// (의존 패키지의 `lib/`처럼 이름으로 알 수 없는 시작점). 기본은 [directory]의
-/// 이름으로 정한다. 소스 디렉터리 안에서는 `build`도 연다
+/// 이름으로 정하되, 패키지 루트면 소스 디렉터리 밖에서 시작한다
+/// ([startsInsideSourceDirectory]). 소스 디렉터리 안에서는 `build`도 연다
 /// ([buildOutputDirectoryName]).
 Iterable<File> indexProjectFiles(
   Directory directory, {
@@ -252,8 +262,7 @@ Iterable<File> indexProjectFiles(
     displayBase: displayBase,
     linkEscapes: linkEscapes,
   );
-  if (insideSourceDirectory ??
-      standardSourceDirectories.contains(p.basename(directory.path))) {
+  if (insideSourceDirectory ?? startsInsideSourceDirectory(directory.path)) {
     walk._sourceDepth = 1;
   }
   yield* walk.filesIn(

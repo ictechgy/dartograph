@@ -105,6 +105,47 @@ void main() {
     },
   );
 
+  // 경로 중간에 `lib`가 있어도 비교 대상 파일 집합에 없으면 비교하지 못한다.
+  for (final (generated, import) in [
+    (
+      'tool/lib/build/.generated/m.g.dart',
+      '../tool/lib/build/.generated/m.g.dart',
+    ),
+    ('lib/.dart_tool/m.g.dart', '.dart_tool/m.g.dart'),
+  ]) {
+    test('a change in $generated is reported as not compared', () async {
+      for (final root in [before, current]) {
+        write(root, 'lib/api.dart', 'int api() => 1;\n');
+        write(
+          root,
+          'lib/local.dart',
+          "import '$import';\n\nclass Local extends Base {\n  void ping() {}\n}\n",
+        );
+      }
+      write(before, generated, 'class Base {}\n');
+      write(current, generated, 'class Base {\n  void ping() {}\n}\n');
+      final result = await impact();
+      expect(result['changes'], isEmpty);
+      expect(
+        (result['limitations'] as List).where(
+          (line) =>
+              (line as String).startsWith('external-inputs-not-compared:'),
+        ),
+        hasLength(1),
+      );
+      for (final side in ['historical', 'current']) {
+        final limits = (result[side] as Map)['limitations'] as List;
+        expect(
+          limits.where(
+            (line) => (line as String).startsWith('cache-external-imports:'),
+          ),
+          hasLength(1),
+          reason: side,
+        );
+      }
+    });
+  }
+
   test('a snapshot reading a file outside the compared set says so', () async {
     write(current, 'lib/api.dart', 'int api() => 1;\n');
     File(
