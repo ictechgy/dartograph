@@ -4,6 +4,18 @@ A Korean version of this changelog is kept in [CHANGELOG.ko.md](CHANGELOG.ko.md)
 
 ## Unreleased
 
+- `routes --role client` no longer states a URL, verb or base that depends on the build configuration as proven. A value read from `String.fromEnvironment`, `bool.hasEnvironment` and similar, from a constant that reads one (including another package's, such as `kReleaseMode`), or through a conditional import or export becomes dynamic, and the new `route-environment-values:` limitation counts those expressions. The analyzer's default had been reported with `dynamic: false`.
+
+- `dead` retains an instance `toJson()` that `jsonEncode` can call (it has a body and no required parameter) under the new retention reason `jsonProtocol`, together with what it uses. The call happens inside the SDK, so live models were reported as unreachable. An unused class with such a method is therefore kept by default, as with overrides; `dead --report-override-only` still lists it. `impact` adds a `json-protocol-callers:` limitation when such a method is changed or impacted. The incremental cache identity changed, so the first run is a cold one.
+
+- `schema` reads relations it used to skip without a limitation: SQL with a backslash before a closing quote (`LIKE '%\'`), `UPDATE OR <action>`, `UPDATE` after a CTE or a trigger's `BEGIN`, `CREATE VIRTUAL`/`TEMP`/`UNLOGGED`/`GLOBAL`/`LOCAL TABLE`, quoted aliases, `INDEXED BY`, and parenthesized join groups. SQL whose string literal never closes counts as an unresolved operand.
+
+- `routes --role client` counts two kinds of request in `route-call-coverage:` that left no trace: a request method called on a client whose type overrides it (`overridden client`), and a request function passed without being called (`tear-off`). Resolving URLs in a function with many local variables now takes linear time.
+
+- `bridges` counts channel calls in files that do not import Flutter services directly, such as `kCh.invokeMethod('save')` on a constant from another file, as `unresolved-receiver-invocations` or `unresolved-stream-listens`. `--messages` counts `send` only in files that import a project file using `BasicMessageChannel`.
+
+- `bridges` no longer states a channel as proven when a subtype in the scanned sources can override the field, or when another file writes the mutable field or top-level variable; the call becomes an unresolved receiver. Overrides and writes in test sources do not affect product files. `schema` uses the same type hierarchy, and neither command treats a private `_x` in another library as an override any more.
+
 ## 0.18.0 - 2026-12-27
 
 - `dead`, `query`, `impact` and the other graph commands retain a member that implements a supertype contract through inheritance. When `class Both extends BaseImpl implements Contract {}` gets `perform()` from `BaseImpl`, `BaseImpl.perform` now has an `override` edge to `Contract.perform` and is an `overrideContract` root; it was reported as unreachable although every call through `Contract` runs it. The graph also gains the edges for a write through an explicit setter, the loop target of `for (x in …)`, the operator of a relational pattern (`case > limit`), the type annotation of each variable in a top-level variable list, a typedef used in any position (not only as a type annotation), and a constructor reached through a tear-off or a dot shorthand. The contract can be declared outside the analyzed sources, including the Dart SDK: with `class Child extends Base implements Comparable<Object> {}`, `Base.compareTo` is an `overrideContract` root.

@@ -1141,6 +1141,7 @@ Future<int> _runImpact(
         'changed source(s) are not attributed to any graph node',
       );
     }
+    limitations.addAll(_jsonProtocolLimitation(indexed, report));
     output.write(
       ImpactReporter.render(
         format ?? ImpactFormat.text,
@@ -2904,6 +2905,28 @@ bool _workspaceListsMember(
   return sawGlob;
 }
 
+/// 변경됐거나 영향받는 `toJson()`의 호출자를 다 보지 못했다는 한계다.
+///
+/// `jsonEncode(user)`는 SDK 안에서 `user.toJson()`을 부른다. 그 간선이 없어 영향이
+/// 0개로 나와도 호출자가 없다는 뜻이 아니다.
+Iterable<String> _jsonProtocolLimitation(
+  AnalyzerGraphResult indexed,
+  ImpactReport report,
+) {
+  final count =
+      {...report.changedSymbols, for (final item in report.impacted) item.id}
+          .where(
+            (id) => indexed.retentionRoots[id] == RetentionReason.jsonProtocol,
+          )
+          .length;
+  return [
+    if (count > 0)
+      'json-protocol-callers: $count changed or impacted toJson() method(s) '
+          'can be called by dart:convert (jsonEncode); those callers are not '
+          'graph edges and are not listed',
+  ];
+}
+
 List<String> _limitations(AnalyzerGraphResult result) {
   final details = [...result.limitationDetails];
   for (final limitation in result.limitations) {
@@ -4605,7 +4628,7 @@ constructor is named "new". symbol.usr is the enclosing declaration's
 dartograph id, the same id space as impact on the same <package-root>.
 Unproven paths, verbs and identities stay dynamic facts or limitations
 (route-call-coverage, ambiguous-base-join, url-rewrite-interceptors,
-route-value-budget, http-wrapper-unresolved, http-wrapper-undeclared,
+route-value-budget, route-environment-values, http-wrapper-unresolved, http-wrapper-undeclared,
 generated-client-unscanned, missing-route-usrs). Test sources (test/, integration_test/) are excluded
 unless --include-tests marks those facts testSource. Literal URLs lose
 userinfo, query and fragment, and high-entropy or webhook segments are masked.

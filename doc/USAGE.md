@@ -394,7 +394,7 @@ override, `<unnamed-extension@…>` 마커는 보수적으로 제외한다. 단�
 상속 멤버를 재정의한 멤버를 모두 보존 루트(`overrideContract`)로 둔다 — 상위 타입을 거친
 디스패치와 프레임워크 호출은 그래프 간선으로 보이지 않기 때문이다. 그래서 `build()`를
 재정의한 위젯이나 `toString()`만 재정의한 클래스는 아무도 만들지 않아도 dead로 보고되지
-않는다. 이 리포트는 재정의 루트를 **가장 가까운 컨테이너 타입이 다른 근거로 살아 있을
+않는다. `toJson()` 루트(`jsonProtocol`)도 같다. 이 리포트는 이 두 루트를 **가장 가까운 컨테이너 타입이 다른 근거로 살아 있을
 때만**(인스턴스화·타입 참조·살아 있는 하위 타입의 상속·다른 루트 멤버) 켜고, 켜진 루트가
 새 타입을 살리면 고정점까지 다시 계산한다(RTA 방식). 기본 루트로는 살아 있지만 이 조건부
 루트로는 미도달인 **선언**을 `info` 심각도로 보고하고 **finding이 있어도 종료 코드 0**이다.
@@ -503,7 +503,11 @@ name)`)와 머리 생성자의 매개변수도 그렇다. 물려받은 멤버는
 다른 수신 객체를 거친 필드 쓰기는 루프가 되돌아오는 자리와 `finally`가 끝나는 자리에서도
 세고, `yield`는 `await`처럼 다른 코드가 돌게 한다. 호출로 보는 것은 메서드·함수 호출, 객체
 생성, `await`, `yield`다 — getter·setter·연산자가 필드를 다시 쓰는 경우는 보지 못한다.
-구문 스캔이라 다른 파일에서 그 필드를 쓰거나 하위 타입이 재정의하는 경우는 보지 못한다.
+스캔한 소스의 하위 타입이 재정의할 수 있는 인스턴스 필드(판정은 `schema`와 같다)와, 다른
+파일이 같은 이름을 다시 쓰는 mutable 필드·최상위 변수의 채널도 믿지 않는다. 다른 파일의
+`obj.ch = …`는 `obj`의 타입을 모르므로 이름만 같아도 쓰기로 본다. `_x`는 같은 라이브러리
+안에서만 따진다. 제품 파일은 테스트 소스(`test/`·`integration_test/`)의 재정의와 쓰기를
+무시한다. 스캔하지 않은 패키지의 하위 타입과 쓰기는 보지 못한다.
 `bridges --events`는 같은 opt-in 형태로 EventChannel `receiveBroadcastStream`
 호출만 bridge-facts v2(`transport: event-channel`, `kind: stream-listen`)로 낸다.
 정적으로 식별한 호출을 반환 스트림의 소비 여부와 무관하게 `stream-listen`으로
@@ -665,6 +669,7 @@ baseline과 다르다. 대량·파일 단위 억제는 baseline을 쓴다(파일
 | `mainEntryPoint` | `lib/`·`bin/`·`example/`의 `main`(설정한 `entry_points`가 있으면 그 파일의 `main`) |
 | `publicApi` | `lib/<package-name>.dart`가 export하는 공개 선언·멤버와, 공개 이름을 하나라도 export하는 그 대표 라이브러리 자체(`--closed-app`이면 쓰지 않음) |
 | `overrideContract` | 상속 멤버를 재정의한 멤버와 상위 getter·setter를 구현하는 인스턴스 필드 |
+| `jsonProtocol` | `jsonEncode`가 이름으로 부르는 인스턴스 `toJson()`(본문이 있고 필수 매개변수가 없는 것). 그 호출은 간선이 아니라서 `impact`는 이런 멤버가 결과에 있으면 `json-protocol-callers` 한계를 낸다 |
 | `visibleForTesting` | 테스트 디렉터리의 선언과 `@visibleForTesting` 선언 |
 | `generatedCode` | 생성 파일(접미사 목록은 README "Analysis limitations")의 선언 |
 | `vmEntryPoint` | `@pragma('vm:entry-point'[, 옵션])` — 두 번째 인자가 리터럴 `false`면 아님 |
@@ -1279,7 +1284,10 @@ thresholds:
   한계 목록이 비어 있어도 분석의 완전성이나 안전한 삭제를 보증하지 않는다.
 - `bridges`는 Flutter services의 직접 import만 채널 provenance로 사용한다. re-export
   barrel을 거친 사용은 추측해 연결하지 않고 `flutter-services-reexports` limitation으로
-  보고한다.
+  보고한다. services를 직접 import하지 않은 파일의 `invokeMethod` 계열·
+  `receiveBroadcastStream` 호출은 수신자를 풀지 않고 `unresolved-receiver-invocations`·
+  `unresolved-stream-listens`로 센다. `send`는 흔한 이름이라 `BasicMessageChannel`을 쓴
+  프로젝트 파일을 import(export 경유 포함)한 파일에서만 `unresolved-basic-message-sends`로 센다.
 - `bridges`는 `MethodChannel('')`처럼 빈 채널·메서드 이름을 그 사실만 건너뛰고
   `empty-bridge-names` limitation으로 집계한다. 한 줄의 빈 이름이 나머지 사실을 가리지
   않는다. 제어 문자가 든 이름·소스 경로는 계속 분석 실패(종료 코드 2)로 전면 거부한다(0.3.0부터의 동작 — 실패 원인은 "Bridges extraction failed" 진단으로 귀속된다).

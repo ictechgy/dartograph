@@ -3702,7 +3702,9 @@ const _cacheSchemaVersion = 9;
 // 패키지를 대응 기록 전에 건너뛰어 `packageUri: lib/src/.generated/`의 대상을
 // 바꾼 뒤에도 낡은 결과를 재사용했고, v47 유닛 사실은 `zz/base.dart`로 import한
 // 유닛을 바뀐 `a/base.dart`와 잇지 못한다.
-const _cacheIdentity = 'dartograph-analysis-$toolVersion-cache-v48-real-paths';
+// `toJson()` 구현이 `jsonProtocol` 보존 루트가 된다(v49). v48 결과에는 그 루트가 없다.
+const _cacheIdentity =
+    'dartograph-analysis-$toolVersion-cache-v49-json-protocol';
 
 /// 캐시 키를 계산하지 않는 경로에서 analyzer보다 먼저 분석 입력을 열거한다.
 ///
@@ -6113,8 +6115,25 @@ RetentionReason? _retentionReason(
   if (annotatedOverride || _overridesInheritedMember(element)) {
     return RetentionReason.overrideContract;
   }
+  if (_answersJsonProtocol(node, element)) return RetentionReason.jsonProtocol;
   return null;
 }
+
+/// `jsonEncode`가 dynamic으로 부를 수 있는 `toJson()` 구현인지다.
+///
+/// 인코더는 인자 없이 부르므로 필수 매개변수가 있는 메서드는 아니다. extension과
+/// extension type의 멤버는 dynamic 호출로 닿지 않고, 추상 선언은 실행할 본문이
+/// 없다. 의존 패키지(dio 등)가 대신 인코딩할 수 있어 `dart:convert`를 import하는
+/// 프로젝트로 좁히지 않는다.
+bool _answersJsonProtocol(Declaration node, Element element) =>
+    node is MethodDeclaration &&
+    node.body is! EmptyFunctionBody &&
+    element is MethodElement &&
+    !element.isStatic &&
+    element.name == 'toJson' &&
+    element.enclosingElement is InterfaceElement &&
+    element.enclosingElement is! ExtensionTypeElement &&
+    element.formalParameters.every((parameter) => parameter.isOptional);
 
 /// [node] 자신과, 변수·필드라면 그것을 감싼 선언의 annotation이다.
 ///

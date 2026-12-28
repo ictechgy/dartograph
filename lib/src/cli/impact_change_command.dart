@@ -121,6 +121,7 @@ Future<int> _runImpactChange(
   List<String> limitsFor(AnalyzerGraphResult indexed, ImpactReport report) => [
     ...limitations,
     ..._limitations(indexed),
+    ..._jsonProtocolLimitation(indexed, report),
     if (report.unattributedSources.isNotEmpty)
       'changed-sources-without-node: some changed inputs are outside the observed graph; inspect changed.unattributedSources',
   ];

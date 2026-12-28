@@ -291,6 +291,7 @@ final class _SourceStringConstants {
     );
   }
 
+  /// 스캔 루트의 pubspec이 적은 패키지 이름이다.
   String? get _rootPackageName {
     if (_readPackageName) return _packageName;
     _readPackageName = true;

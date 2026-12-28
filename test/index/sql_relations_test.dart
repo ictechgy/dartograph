@@ -131,6 +131,91 @@ void main() {
     expect(escapeName('a.b'), 'a%2Eb');
   });
 
+  group('흔적 없이 사라지던 관계를 읽는다', () {
+    const cases = <String, List<String>>{
+      "UPDATE OR IGNORE t1 SET a = 1": ['t1'],
+      "UPDATE OR REPLACE main.t1 SET a = 1": ['main.t1'],
+      "WITH x AS (SELECT 1) UPDATE t2 SET a = 1": ['t2'],
+      "WITH x AS (SELECT 1), y(a) AS (SELECT 2) UPDATE OR FAIL t2 SET a = 1": [
+        't2',
+      ],
+      "WITH u AS (UPDATE t2 SET a = 1 RETURNING *) SELECT * FROM u": ['t2'],
+      'CREATE VIRTUAL TABLE t3 USING fts5(a)': ['t3'],
+      'CREATE VIRTUAL TABLE IF NOT EXISTS t3 USING fts5(a)': ['t3'],
+      'CREATE TEMP TABLE t4 (a INT)': ['t4'],
+      'CREATE TEMPORARY TABLE t4 (a INT)': ['t4'],
+      'CREATE GLOBAL TEMPORARY TABLE t4 (a INT)': ['t4'],
+      'CREATE UNLOGGED TABLE t4 (a INT)': ['t4'],
+      'CREATE TRIGGER g AFTER INSERT ON a BEGIN UPDATE b SET x = 1; '
+          'UPDATE c SET x = 1; END': [
+        'a',
+        'b',
+        'c',
+      ],
+      'SELECT * FROM `a` AS `x`, `b` AS `y`': ['a', 'b'],
+      'SELECT * FROM a "x", b': ['a', 'b'],
+      "SELECT * FROM a AS 'x', b": ['a', 'b'],
+      r"SELECT * FROM a WHERE x LIKE ? ESCAPE '\' UNION SELECT * FROM b": [
+        'a',
+        'b',
+      ],
+      r"SELECT * FROM a WHERE x LIKE 'q' ESCAPE '\' UNION SELECT * FROM b "
+          r"WHERE y LIKE 'z' ESCAPE '\'": [
+        'a',
+        'b',
+      ],
+      'SELECT * FROM (a JOIN b ON a.i = b.i)': ['a', 'b'],
+      'SELECT * FROM (a JOIN b), c': ['a', 'c', 'b'],
+      'SELECT * FROM (a), b': ['a', 'b'],
+      'SELECT * FROM ((a), b) AS q, c': ['a', 'b', 'c'],
+      'SELECT * FROM a INDEXED BY i, b': ['a', 'b'],
+      'SELECT * FROM a AS x INDEXED BY i, b y NOT INDEXED, c': ['a', 'b', 'c'],
+    };
+    for (final MapEntry(key: sql, value: expected) in cases.entries) {
+      test(sql, () {
+        for (final strict in [false, true]) {
+          final result = sqlRelations(sql, strict: strict);
+          expect([for (final r in result.relations) r.name], expected);
+          expect(result.unresolved, 0);
+        }
+      });
+    }
+  });
+
+  test('UPDATE·OR·TABLE이 문장을 열지 않으면 관계가 아니다', () {
+    expect(relations('SELECT * FROM a FOR UPDATE'), ['a']);
+    expect(
+      relations('INSERT INTO a VALUES (1) ON CONFLICT (i) DO UPDATE SET x = 1'),
+      ['a'],
+    );
+    expect(
+      relations('CREATE TRIGGER g AFTER UPDATE OF x ON a BEGIN SELECT 1; END'),
+      ['a'],
+    );
+    expect(relations('begin update the set'), isEmpty);
+    expect(relations('put it on a temp table'), isEmpty);
+    // 하위 질의 괄호는 안쪽 키워드가 읽는다.
+    expect(relations('SELECT * FROM (SELECT * FROM a) AS x, b'), ['b', 'a']);
+  });
+
+  test('닫히지 않은 문자열은 미해석이고 escape한 따옴표는 문자열이다', () {
+    expect(sqlRelations("SELECT * FROM a WHERE x = 'y FROM b").unresolved, 1);
+    final escaped = sqlRelations(r"SELECT * FROM a WHERE x = 'it\'s FROM b'");
+    expect([for (final r in escaped.relations) r.name], ['a']);
+    expect(escaped.unresolved, 0);
+    // 게이트 없는 산문의 아포스트로피는 SQL이 아니다.
+    final prose = sqlRelations("DELETE the user's data", strict: true);
+    expect(prose.relations, isEmpty);
+    expect(prose.unresolved, 0);
+  });
+
+  test('UPDATE가 많은 문장도 한 번에 훑는다', () {
+    final sql = 'WITH a AS (UPDATE t) ${', a AS (UPDATE t)' * 40000}';
+    final watch = Stopwatch()..start();
+    expect(sqlRelations(sql).relations, isEmpty);
+    expect(watch.elapsed, lessThan(const Duration(seconds: 10)));
+  });
+
   test('INTO·ON의 앞쪽 단어 판정은 본문이 ;인 토큰에서 끊긴다', () {
     expect(relations('INSERT "x" INTO t'), ['t']);
     // 포트 원본은 인용 여부를 보지 않고 본문으로 경계를 가른다.

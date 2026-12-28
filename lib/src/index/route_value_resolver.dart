@@ -2,6 +2,7 @@ import 'package:analyzer/dart/ast/ast.dart';
 import 'package:analyzer/dart/ast/visitor.dart';
 import 'package:analyzer/dart/element/element.dart';
 
+import 'build_dependence.dart';
 import 'route_url_rules.dart';
 
 /// 문자열 식을 URL 조각으로 푼 결과다.
@@ -42,6 +43,9 @@ final class ValueDeclarations {
   /// 분석한 유닛 안의 하위 타입이 getter·필드로 재정의한 인스턴스 필드다.
   final _overridden = <Element>{};
 
+  /// 빌드 설정에 따라 달라지는 값의 판정이다.
+  final build = BuildDependence();
+
   /// [unit]의 최상위 변수·static 필드·초기식이 있는 final 인스턴스 필드를 모은다.
   ///
   /// final·const만 모은다 — 다시 대입될 수 있는 변수는 초기식만으로 값을 증명할
@@ -52,8 +56,10 @@ final class ValueDeclarations {
   ///
   /// [overrides]가 거짓이면 이 유닛의 타입이 하는 재정의는 적지 않는다(출력에서
   /// 뺀 테스트 유닛). 값 선언은 제품 코드가 참조할 수 있어 그대로 모은다.
-  void collect(CompilationUnit unit, {bool overrides = true}) =>
-      unit.accept(_DeclarationCollector(this, overrides: overrides));
+  void collect(CompilationUnit unit, {bool overrides = true}) {
+    build.collect(unit);
+    unit.accept(_DeclarationCollector(this, overrides: overrides));
+  }
 
   /// 증명된 초기식이다.
   Expression? initializerOf(Element element) =>
@@ -163,7 +169,8 @@ final class _DeclarationCollector extends RecursiveAstVisitor<void> {
 ///
 /// 문자열 리터럴·인접 문자열·보간·`+` 연결·상수(analyzer 상수 평가)·증명된
 /// final 선언과 다시 대입되지 않는 지역 변수를 따라간다. 풀지 못한 식은 값
-/// 조각으로 남긴다 — 추측해 리터럴로 만들지 않는다.
+/// 조각으로 남긴다 — 추측해 리터럴로 만들지 않는다. 빌드 설정에 따라 달라지는
+/// 값([BuildDependence])도 값 조각이다.
 final class RouteValueResolver {
   /// 프로젝트 [declarations]로 해석기를 만든다.
   RouteValueResolver(this.declarations);
@@ -184,11 +191,17 @@ final class RouteValueResolver {
   /// 상한을 넘어 값 조각으로 내린 식의 수다(`route-value-budget:`).
   var budgetExceeded = 0;
 
-  /// 프로젝트 선언(최상위·필드)의 풀이 결과다. 문맥과 무관해 한 번만 푼다.
-  final _declarationParts = <Element, List<UrlPart>>{};
+  /// 빌드 설정에 따라 달라지는 값을 읽어 값 조각으로 내린 식과 어노테이션이다
+  /// (`route-environment-values:`).
+  final buildDependent = <AstNode>{};
 
-  /// 지역 변수의 증명된 초기식이다(없으면 null).
-  final _localInitializers = <LocalVariableElement, Expression?>{};
+  /// 프로젝트 선언(최상위·필드)의 풀이 결과와, 그 풀이가 빌드 설정에 달린 값을
+  /// 만났는지다. 문맥과 무관해 한 번만 푼다.
+  final _declarationParts =
+      <Element, ({List<UrlPart> parts, bool buildDependent})>{};
+
+  /// 함수 본문마다 한 번 훑은 지역 변수 표다.
+  final _localTables = <FunctionBody, _LocalTable>{};
 
   var _partCount = 0;
   var _characters = 0;
@@ -198,13 +211,19 @@ final class RouteValueResolver {
   /// 메모하지 않는다.
   var _cuts = 0;
 
+  /// 지금 푸는 식이 빌드 설정에 따라 달라지는 값을 만났는지다.
+  var _buildDependent = false;
+
   /// [expression]을 조각으로 푼다.
   ResolvedUrl resolve(Expression expression) {
     _partCount = 0;
     _characters = 0;
     _steps = 0;
+    _buildDependent = false;
     try {
-      return ResolvedUrl(_parts(expression, 0, <Element>{}));
+      final parts = _parts(expression, 0, <Element>{});
+      if (_buildDependent) buildDependent.add(expression);
+      return ResolvedUrl(parts);
     } on _BudgetExceeded {
       budgetExceeded++;
       return ResolvedUrl([
@@ -296,10 +315,27 @@ final class RouteValueResolver {
     final element = referencedVariable(node);
     final opaque = ValueUrlPart(fromParameter: _parameterDerived(node));
     if (element == null) return _charge([opaque]);
-    final constant = _constantString(element);
-    if (constant != null) return _charge([LiteralUrlPart(constant)]);
+    if (declarations.build.isConfiguredReference(node)) {
+      if (element.isConst || declarations.initializerOf(element) != null) {
+        _buildDependent = true;
+      }
+      return _charge([opaque]);
+    }
+    if (element.isConst) {
+      // 빌드마다 다른 상수는 평가한 값 대신 초기식을 따라가, 달라지는 조각만
+      // 값으로 남긴다(`'$apiBase/v1'`의 `/v1`은 그대로다).
+      if (declarations.build.isBuildConstant(element)) {
+        _buildDependent = true;
+      } else {
+        final constant = element.computeConstantValue()?.toStringValue();
+        if (constant != null) return _charge([LiteralUrlPart(constant)]);
+      }
+    }
     final known = _declarationParts[element];
-    if (known != null) return _charge(known);
+    if (known != null) {
+      if (known.buildDependent) _buildDependent = true;
+      return _charge(known.parts);
+    }
     if (!visiting.add(element)) {
       _cuts++;
       return _charge([opaque]);
@@ -309,10 +345,16 @@ final class RouteValueResolver {
       final initializer = declared ?? _localInitializer(node, element);
       if (initializer == null) return _charge([opaque]);
       final cuts = _cuts;
+      final outer = _buildDependent;
+      _buildDependent = false;
       final parts = _parts(initializer, depth + 1, visiting);
       if (declared != null && cuts == _cuts) {
-        _declarationParts[element] = mergeUrlLiterals(parts);
+        _declarationParts[element] = (
+          parts: mergeUrlLiterals(parts),
+          buildDependent: _buildDependent,
+        );
       }
+      _buildDependent = _buildDependent || outer;
       return parts;
     } finally {
       visiting.remove(element);
@@ -320,28 +362,29 @@ final class RouteValueResolver {
   }
 
   /// 증명된 [element]의 초기식이다. 파일 밖 final·const 선언과, [usage]를
-  /// 감싸는 함수에서 다시 대입되지 않는 지역 변수만 돌려준다.
-  Expression? initializerOf(Expression usage, VariableElement element) =>
-      declarations.initializerOf(element) ?? _localInitializer(usage, element);
-
-  String? _constantString(VariableElement element) {
-    if (!element.isConst) return null;
-    return element.computeConstantValue()?.toStringValue();
+  /// 감싸는 함수에서 다시 대입되지 않는 지역 변수만 돌려준다. 조건부 import가
+  /// 고른 선언은 다른 빌드에서 다른 선언이라 초기식을 돌려주지 않는다.
+  Expression? initializerOf(Expression usage, VariableElement element) {
+    final initializer =
+        declarations.initializerOf(element) ??
+        _localInitializer(usage, element);
+    if (initializer != null &&
+        declarations.build.isConfiguredReference(usage)) {
+      buildDependent.add(usage);
+      return null;
+    }
+    return initializer;
   }
 
   /// 다시 대입되지 않는 지역 변수의 초기식이다.
   Expression? _localInitializer(Expression usage, VariableElement element) {
     if (element is! LocalVariableElement) return null;
-    if (_localInitializers.containsKey(element)) {
-      return _localInitializers[element];
-    }
     final scope = _outermostBody(usage);
     if (scope == null) return null;
-    final finder = _LocalFinder(element);
-    scope.accept(finder);
-    return _localInitializers[element] = finder.assigned
+    final table = _localTables[scope] ??= _LocalTable.of(scope);
+    return table.assigned.contains(element)
         ? null
-        : finder.declaration?.initializer;
+        : table.initializers[element];
   }
 
   LocalVariableElement? _localVariable(Expression expression) {
@@ -436,57 +479,75 @@ FunctionBody? _outermostBody(AstNode node) {
   return found;
 }
 
-/// 지역 변수 하나의 선언과 쓰기를 찾는다.
+/// 함수 본문 하나의 지역 변수 초기식과 쓰기다. 변수마다 본문을 다시 훑으면 지역
+/// 변수가 많은 함수에서 시간이 2차로 늘므로 한 번만 훑는다.
 ///
 /// 쓰기는 문법 노드를 열거하지 않고 쓰기 문맥으로 판정한다 — 대입·복합 대입·
 /// 증감뿐 아니라 `for (x in …)`의 루프 대상과 패턴 대입(`(x, _) = …`)도 같은
 /// 변수를 다시 쓴다.
-final class _LocalFinder extends RecursiveAstVisitor<void> {
-  _LocalFinder(this.element);
+final class _LocalTable extends RecursiveAstVisitor<void> {
+  _LocalTable._();
 
-  final LocalVariableElement element;
-  VariableDeclaration? declaration;
-  var assigned = false;
+  /// [body]를 훑어 표를 만든다.
+  factory _LocalTable.of(FunctionBody body) {
+    final table = _LocalTable._();
+    body.accept(table);
+    return table;
+  }
+
+  /// 초기식이 있는 선언의 초기식이다.
+  final initializers = <Element, Expression>{};
+
+  /// 다시 쓰이는 변수다(지역 변수가 아닌 쓰기 대상도 든다).
+  final assigned = <Element>{};
+
+  void _write(Element? element) {
+    if (element != null) assigned.add(element);
+  }
 
   @override
   void visitVariableDeclaration(VariableDeclaration node) {
-    if (node.declaredFragment?.element == element) declaration = node;
+    final element = node.declaredFragment?.element;
+    final initializer = node.initializer;
+    if (element != null && initializer != null) {
+      initializers[element] = initializer;
+    }
     super.visitVariableDeclaration(node);
   }
 
   @override
   void visitSimpleIdentifier(SimpleIdentifier node) {
-    if (node.element == element && node.inSetterContext()) assigned = true;
+    if (node.inSetterContext()) _write(node.element);
     super.visitSimpleIdentifier(node);
   }
 
   @override
   void visitAssignmentExpression(AssignmentExpression node) {
-    if (node.writeElement?.baseElement == element) assigned = true;
+    _write(node.writeElement?.baseElement);
     super.visitAssignmentExpression(node);
   }
 
   @override
   void visitPostfixExpression(PostfixExpression node) {
-    if (node.writeElement?.baseElement == element) assigned = true;
+    _write(node.writeElement?.baseElement);
     super.visitPostfixExpression(node);
   }
 
   @override
   void visitPrefixExpression(PrefixExpression node) {
-    if (node.writeElement?.baseElement == element) assigned = true;
+    _write(node.writeElement?.baseElement);
     super.visitPrefixExpression(node);
   }
 
   @override
   void visitForEachPartsWithIdentifier(ForEachPartsWithIdentifier node) {
-    if (node.identifier.element == element) assigned = true;
+    _write(node.identifier.element);
     super.visitForEachPartsWithIdentifier(node);
   }
 
   @override
   void visitAssignedVariablePattern(AssignedVariablePattern node) {
-    if (node.element == element) assigned = true;
+    _write(node.element);
     super.visitAssignedVariablePattern(node);
   }
 }
