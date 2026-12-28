@@ -131,7 +131,8 @@ final class IncrementalCache {
   /// 미스가 되어 다음 실행이 전체 재해석으로 복구한다. [tokenFile]도 같은 버전을 쓴다.
   /// v2: `_UnitFacts.complexity` 필드 추가.
   /// v3: `dup` 전용 토큰 사실을 사실 파일에서 [tokenFile]로 분리.
-  static const schemaVersion = 3;
+  /// v4: 형식은 v3와 같고, `toJson()` 구현이 `jsonProtocol` 보존 루트가 된다.
+  static const schemaVersion = 4;
 
   static const _fileName = 'facts.json';
 

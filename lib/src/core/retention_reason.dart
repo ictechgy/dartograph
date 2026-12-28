@@ -11,6 +11,10 @@ enum RetentionReason {
   /// 프레임워크나 언어 런타임이 상위 계약을 통해 호출하는 재정의다.
   overrideContract,
 
+  /// `dart:convert`의 JSON 인코더가 이름으로 호출하는 `toJson()`이다. 그 dynamic
+  /// 호출은 SDK 안에 있어 그래프 간선으로 보이지 않는다.
+  jsonProtocol,
+
   /// 테스트 또는 테스트 전용 API에서 시작하는 참조다.
   visibleForTesting,
 

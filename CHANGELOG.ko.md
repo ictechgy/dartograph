@@ -4,6 +4,18 @@
 
 ## Unreleased
 
+- `routes --role client`가 빌드 설정에 따라 달라지는 URL·동사·base를 확정값으로 내지 않는다. `String.fromEnvironment`·`bool.hasEnvironment` 등에서 읽은 값, 그것을 읽는 상수(`kReleaseMode` 같은 다른 패키지의 상수 포함), 조건부 import·export로 들어온 값은 dynamic이 되고, 새 한계 `route-environment-values:`가 그 식을 센다. 지금까지는 분석기의 기본값을 `dynamic: false`로 냈다.
+
+- `dead`가 `jsonEncode`가 부를 수 있는 인스턴스 `toJson()`(본문이 있고 필수 매개변수가 없는 것)과 그것이 쓰는 선언을 새 보존 근거 `jsonProtocol`로 보존한다. 호출이 SDK 안에서 일어나 살아 있는 모델이 미도달로 보고됐다. 그래서 이런 메서드가 있는 미사용 클래스도 override와 같이 기본으로는 보존되며, `dead --report-override-only`는 계속 보고한다. 이런 메서드가 변경됐거나 영향받으면 `impact`가 `json-protocol-callers:` 한계를 낸다. 증분 캐시 신원이 바뀌어 첫 실행은 캐시 없이 돈다.
+
+- `schema`가 한계 없이 건너뛰던 관계를 읽는다: 닫는 따옴표 앞에 역슬래시가 있는 SQL(`LIKE '%\'`), `UPDATE OR <action>`, CTE나 트리거 `BEGIN` 뒤의 `UPDATE`, `CREATE VIRTUAL`·`TEMP`·`UNLOGGED`·`GLOBAL`·`LOCAL TABLE`, 따옴표로 쓴 별칭, `INDEXED BY`, 괄호로 묶은 join. 문자열 리터럴이 닫히지 않는 SQL은 미해석 피연산자로 센다.
+
+- `routes --role client`가 흔적 없이 빠지던 두 요청을 `route-call-coverage:`로 센다: 요청 메서드를 재정의한 타입의 클라이언트 호출(`overridden client`)과 호출하지 않고 넘긴 요청 함수(`tear-off`)다. 지역 변수가 많은 함수의 URL 해석이 선형 시간에 끝난다.
+
+- `bridges`가 Flutter services를 직접 import하지 않은 파일의 채널 호출(다른 파일의 상수를 쓰는 `kCh.invokeMethod('save')` 등)을 `unresolved-receiver-invocations`나 `unresolved-stream-listens`로 센다. `--messages`의 `send`는 `BasicMessageChannel`을 쓰는 프로젝트 파일을 import한 파일에서만 센다.
+
+- `bridges`가 스캔한 소스의 하위 타입이 재정의할 수 있는 필드나 다른 파일이 다시 쓰는 mutable 필드·최상위 변수의 채널을 확정값으로 내지 않는다. 그 호출은 미해석 수신자가 된다. 테스트 소스의 재정의와 쓰기는 제품 파일에 영향을 주지 않는다. `schema`도 같은 타입 계층을 쓰며, 두 명령 모두 다른 라이브러리의 비공개 `_x`를 더는 재정의로 보지 않는다.
+
 ## 0.18.0 - 2026-12-27
 
 - `dead`·`query`·`impact` 등 그래프 명령이 상속으로 상위 타입 계약을 구현하는 멤버를 보존한다. `class Both extends BaseImpl implements Contract {}`가 `perform()`을 `BaseImpl`에서 받으면 `BaseImpl.perform`이 `Contract.perform`으로 가는 `override` 간선을 갖고 `overrideContract` 루트가 된다. `Contract`를 거친 호출이 모두 그 구현을 실행하는데도 미도달로 보고됐다. 명시적 setter를 거친 쓰기, `for (x in …)`의 루프 대상, 관계 패턴(`case > limit`)의 연산자, 최상위 변수 목록에서 변수마다의 타입 표기, 타입 표기가 아닌 위치의 typedef 사용, tear-off나 dot shorthand로 닿는 생성자도 간선이 된다. 계약이 분석한 소스 밖(Dart SDK 포함)에 선언돼 있어도 같다. `class Child extends Base implements Comparable<Object> {}`에서 `Base.compareTo`가 `overrideContract` 루트다.

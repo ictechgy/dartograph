@@ -675,6 +675,9 @@ final class ReachabilityAnalyzer {
 
   /// 재정의 멤버 루트만이 살리는 선언을 info 발견으로 반환한다.
   ///
+  /// JSON 인코더가 부르는 `toJson()` 루트(`jsonProtocol`)도 인스턴스가 있어야
+  /// 실행되므로 재정의 루트와 똑같이 다룬다.
+  ///
   /// 기본 dead는 `overrideContract` 루트를 무조건 보존한다. 상위 타입을 거친
   /// 디스패치·프레임워크 호출은 그래프 간선으로 보이지 않기 때문이다. 하지만
   /// 재정의 멤버는 그 타입(또는 하위 타입)의 인스턴스가 있어야 호출된다. 이
@@ -700,7 +703,7 @@ final class ReachabilityAnalyzer {
     // 재정의 루트(합성 입력)는 조건을 판정할 수 없으므로 보수적으로 켜 둔다.
     final pending = SplayTreeMap<String, String>();
     for (final entry in roots.entries) {
-      final container = entry.value == RetentionReason.overrideContract
+      final container = _conditionalReasons.contains(entry.value)
           ? nearestMemberContainer(entry.key, nodeIds)
           : null;
       if (container == null) {
@@ -737,8 +740,9 @@ final class ReachabilityAnalyzer {
           source: finding.source,
           line: finding.line,
           column: finding.column,
-          reason:
-              'retained only by override members of otherwise unreached types',
+          reason: roots[reachingRoot] == RetentionReason.jsonProtocol
+              ? 'retained only by toJson() of otherwise unreached types'
+              : 'retained only by override members of otherwise unreached types',
           retentionRootsChecked: reachingRoot != null
               ? [reachingRoot]
               : unmetRoots,
@@ -1069,6 +1073,12 @@ final class _SourceLimitations {
 bool _isLibraryId(String id) =>
     !id.contains('::') &&
     (id.startsWith('package:') || id.startsWith('project:'));
+
+/// 담은 타입의 인스턴스가 있어야 실행되는 멤버의 보존 사유다.
+const _conditionalReasons = {
+  RetentionReason.overrideContract,
+  RetentionReason.jsonProtocol,
+};
 
 /// [id]가 보존 루트인 라이브러리(대표 라이브러리)인지 본다.
 ///

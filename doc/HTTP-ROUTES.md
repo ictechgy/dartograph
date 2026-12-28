@@ -66,6 +66,10 @@ Dart SDK `Uri` 동작(3.13.3 실행 확인): `Uri.parse`는 점 세그먼트를 
   조각이다(분석하지 않은 패키지의 하위 타입은 보지 못한다). 하위 타입이 직접 선언하지
   않고 mixin·상위 클래스에서 다른 getter를 받는 경우(`class Api = Base with Replacement;`)도
   재정의다. 테스트를 제외한 출력에서는 테스트 파일에만 있는 재정의를 세지 않는다.
+- 빌드 설정에 따라 달라지는 값은 값 조각이고 `route-environment-values:`로 센다 —
+  `String.fromEnvironment`·`bool.hasEnvironment` 등의 결과, 그것을 읽는 상수(다른 패키지의
+  `kReleaseMode` 포함), 조건부 import·export로 들어온 이름이다. 분석기가 고른 기본값이나
+  플랫폼 하나를 실제 URL로 확정하지 않는다.
 - 식 하나를 푸는 데는 조각 512개·리터럴 8,192자·방문 4,096회의 상한이 있다. 서로를 여러
   번 보간하는 선언처럼 상한을 넘는 식은 dynamic이고 `route-value-budget:`로 센다.
 - 보간은 세그먼트 전체를 채울 때만 `{}`다. 세그먼트 일부·한 세그먼트에 둘 이상이면 dynamic과
@@ -142,10 +146,11 @@ Dart SDK `Uri` 동작(3.13.3 실행 확인): `Uri.parse`는 점 세그먼트를 
 
 | 접두사 | 측 | 뜻 |
 |---|---|---|
-| `route-call-coverage:` | 호출 측 | 모델링하지 않은 API(dio `fetch`·`download`, dart:io `HttpClient`, chopper `ChopperClient` 직접 호출) 호출 수, 해석되지 않은 HTTP 클라이언트 패키지 import 수(pub get 필요) |
+| `route-call-coverage:` | 호출 측 | 모델링하지 않은 API(dio `fetch`·`download`, dart:io `HttpClient`, chopper `ChopperClient` 직접 호출) 호출 수, 하위 타입이 요청 메서드를 재정의한 클라이언트의 호출(`overridden client`)과 호출하지 않고 넘긴 요청 함수(`tear-off`) 수, 해석되지 않은 HTTP 클라이언트 패키지 import 수(pub get 필요) |
 | `ambiguous-base-join:` | 호출 측 | 미상 dio base 뒤 상대 경로 수 |
 | `url-rewrite-interceptors:` | 호출 측 | dio 요청을 다시 쓰는 위치 수 |
 | `route-value-budget:` | 호출 측 | 해석 상한을 넘어 dynamic으로 내린 URL 식 수 |
+| `route-environment-values:` | 호출 측 | 빌드 설정에 따라 달라지는 값을 읽어 확정하지 않은 URL·동사·클라이언트 식 수 |
 | `http-wrapper-unresolved:` | 호출 측 | 호출이 0건인 dart 래퍼 선언(`wrappers[n]`) |
 | `http-wrapper-undeclared:` | 호출 측 | 선언되지 않은 래퍼 싱크 수 |
 | `generated-client-unscanned:` | 호출 측 | 서비스 선언(retrofit.dart·chopper) 없이 HTTP 호출을 담은 생성 파일 수 |

@@ -1673,6 +1673,32 @@ void run(Database db) =>
     expect(summarize(result), ['users@4']);
   });
 
+  test('sqflite SQL의 드문 문법도 관계를 빠뜨리지 않는다', () async {
+    await write('lib/repo.dart', r'''
+import 'package:sqflite/sqflite.dart';
+
+void run(Database db) {
+  db.rawQuery(r"SELECT * FROM users WHERE p LIKE '%\' ORDER BY id");
+  db.rawUpdate("UPDATE OR REPLACE accounts SET a = 1");
+  db.execute("CREATE VIRTUAL TABLE docs USING fts5(body)");
+  db.rawQuery("SELECT * FROM (orders JOIN items ON 1 = 1), notes");
+  db.rawQuery("SELECT * FROM plain");
+}
+''');
+
+    final result = await indexSchema(root.path);
+
+    expect(summarize(result), [
+      'users@4',
+      'accounts@5',
+      'docs@6',
+      'items@7',
+      'notes@7',
+      'orders@7',
+      'plain@8',
+    ]);
+  });
+
   test('동적 channel 절단은 서로게이트 쌍을 쪼개지 않는다', () async {
     // 요약은 `t + '` 5글자로 시작한다 — 154글자를 더하면 astral 문자의 상위
     // 서로게이트가 160번째 code unit이 되어 단순 절단이 짝을 쪼갠다.

@@ -161,6 +161,37 @@ bool isChopperClientRequest(Element? element) {
       chopperClientMethods.contains(element.name);
 }
 
+/// [element]가 라이브러리의 요청 함수·메서드인지다(모델링하지 않는 것도 든다).
+bool isLibraryRequest(Element? element) =>
+    httpTopLevelVerb(element) != null ||
+    httpClientMethodVerb(element) != null ||
+    _dioRequestNames.contains(dioMethodName(element)) ||
+    isIoHttpClientRequest(element) ||
+    isChopperClientRequest(element);
+
+/// [element]가 package:http `Client`·dio `Dio`의 요청 메서드를 라이브러리 밖에서
+/// 재정의한 것인지다. 본문이 어떤 요청을 보내는지 모르므로 의미를 주장하지 않고
+/// 호출만 센다.
+bool isOverriddenClientRequest(Element? element) {
+  if (element is! MethodElement || element.isStatic) return false;
+  final owner = element.enclosingElement;
+  if (owner is! InterfaceElement) return false;
+  if (httpClientVerbs.containsKey(element.name) &&
+      !isFromPackage(element, 'http') &&
+      hasPackageSupertype(owner, 'http', const {'Client'})) {
+    return true;
+  }
+  return _dioRequestNames.contains(element.name) &&
+      !isFromPackage(element, 'dio') &&
+      hasPackageSupertype(owner, 'dio', const {'Dio', 'DioMixin'});
+}
+
+final _dioRequestNames = {
+  ...dioFixedVerbs.keys,
+  ...dioRequestMethods,
+  ...dioUnmodelledMethods,
+};
+
 /// 상수 객체가 [package]의 [name] 타입(또는 그 하위 타입)의 인스턴스인지다.
 bool isPackageConstant(DartObject? value, String package, String name) {
   final type = value?.type?.element;

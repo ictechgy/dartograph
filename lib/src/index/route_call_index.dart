@@ -374,6 +374,11 @@ final class _RouteScan {
         'route-value-budget: ${resolver.budgetExceeded} URL expression(s) '
             'expand past the resolver budget (declarations that interpolate '
             'each other repeatedly); they are dynamic facts',
+      if (resolver.buildDependent.isNotEmpty)
+        'route-environment-values: ${resolver.buildDependent.length} URL, '
+            'verb or client expression(s) read a value that depends on the '
+            'build configuration (fromEnvironment, hasEnvironment or a '
+            'conditional import); that value is unknown, not its default',
       if (unresolvedWrappers.isNotEmpty)
         'http-wrapper-unresolved: ${unresolvedWrappers.length} declared dart '
             'wrapper(s) matched no call (${unresolvedWrappers.join(', ')}); '
@@ -1075,8 +1080,45 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
       _count('dart:io HttpClient');
     } else if (isChopperClientRequest(element)) {
       _count('chopper ChopperClient');
+    } else if (isOverriddenClientRequest(element)) {
+      _count('overridden client');
     }
   }
+
+  /// 호출하지 않고 요청 함수를 값으로 넘기면(`final f = http.get;`,
+  /// `paths.forEach(dio.get)`) 그 요청의 URL을 볼 수 없다.
+  @override
+  void visitSimpleIdentifier(SimpleIdentifier node) {
+    final parent = node.parent;
+    final invoked = parent is MethodInvocation && parent.methodName == node;
+    final element = node.element?.baseElement;
+    if (!invoked &&
+        (isLibraryRequest(element) || isOverriddenClientRequest(element))) {
+      _countTearOff(node, element);
+    }
+    super.visitSimpleIdentifier(node);
+  }
+
+  @override
+  void visitConstructorReference(ConstructorReference node) {
+    final element = node.constructorName.element?.baseElement;
+    if (isHttpRequestConstructor(element)) _countTearOff(node, element);
+    super.visitConstructorReference(node);
+  }
+
+  void _countTearOff(AstNode node, Element? element) {
+    if (scan.wrapperFor(element) == null && !scan.insideDeclaredWrapper(node)) {
+      _count('tear-off');
+    }
+  }
+
+  /// 문서 주석의 `[http.get]`은 사용이 아니다.
+  @override
+  void visitComment(Comment node) {}
+
+  /// `show get`의 이름도 사용이 아니다.
+  @override
+  void visitShowCombinator(ShowCombinator node) {}
 
   void _count(String reason) =>
       scan.coverage.update(reason, (n) => n + 1, ifAbsent: () => 1);
@@ -1106,18 +1148,39 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
     final element = node.declaredFragment?.element;
     final service = element == null ? null : _serviceAnnotation(element);
     if (service != null && element != null) {
+      final buildBase = node.metadata.any(
+        (annotation) =>
+            isPackageConstant(
+              annotation.elementAnnotation?.computeConstantValue(),
+              service.library,
+              service.library == 'retrofit' ? 'RestApi' : 'ChopperApi',
+            ) &&
+            _dependsOnBuild(annotation, 'baseUrl', service.library),
+      );
       final members = node.body is BlockClassBody
           ? (node.body as BlockClassBody).members
           : const <ClassMember>[];
       for (final method in members.whereType<MethodDeclaration>()) {
         if (service.library == 'retrofit') {
-          _retrofitMethod(method, element, service.value);
+          _retrofitMethod(method, element, service.value, buildBase);
         } else {
-          _chopperMethod(method, service.value);
+          _chopperMethod(method, service.value, buildBase);
         }
       }
     }
     super.visitClassDeclaration(node);
+  }
+
+  /// [annotation] 객체의 [field] 값이 빌드 설정에 따라 달라지는지다. 달라지면
+  /// 한계로 세고, 호출자는 평가한 값을 쓰지 않는다.
+  bool _dependsOnBuild(Annotation annotation, String field, String package) {
+    final depends = scan.declarations.build.annotationFieldDepends(
+      annotation,
+      field,
+      package,
+    );
+    if (depends) scan.resolver.buildDependent.add(annotation);
+    return depends;
   }
 
   // package:http ---------------------------------------------------------
@@ -1478,15 +1541,18 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
     MethodDeclaration method,
     ClassElement service,
     DartObject? serviceValue,
+    bool buildBase,
   ) {
     for (final annotation in method.metadata) {
       final value = annotation.elementAnnotation?.computeConstantValue();
       if (!isPackageConstant(value, 'retrofit', 'Method')) continue;
-      final verb = constantField(value, 'method')?.toStringValue();
-      final path = constantField(value, 'path')?.toStringValue();
+      final verb = _annotationString(annotation, value, 'method', 'retrofit');
+      final path = _annotationString(annotation, value, 'path', 'retrofit');
       final names = _pathParameters(method, 'retrofit', 'value');
-      final base = _retrofitBase(service, serviceValue);
-      final composed = path == null || base == null
+      final base = buildBase
+          ? (base: null)
+          : _retrofitBase(service, serviceValue);
+      final composed = path == null || base == null || names == null
           ? const ComposedRoute.dynamicRoute()
           : _dioCompose(
               _placeholderParts(path, names, replaceAll: true),
@@ -1528,17 +1594,26 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
   /// `@Get(path: …)` 같은 메서드 하나다. chopper_generator 8.7.0이 생성 시점에
   /// `@ChopperApi(baseUrl)`과 경로를 문자열로 합치고(`@Path`는 `replaceFirst`),
   /// 실행 시 `Request.buildUri`가 `ChopperClient.baseUrl`과 슬래시 결합한다.
-  void _chopperMethod(MethodDeclaration method, DartObject? serviceValue) {
+  ///
+  /// [buildBase]면 서비스 base가 빌드마다 다르다. 실행 시 base와 마찬가지로
+  /// 모르는 앞부분이라, 경로만 base 앵커로 낸다.
+  void _chopperMethod(
+    MethodDeclaration method,
+    DartObject? serviceValue,
+    bool buildBase,
+  ) {
     for (final annotation in method.metadata) {
       final value = annotation.elementAnnotation?.computeConstantValue();
       if (!isPackageConstant(value, 'chopper', 'Method')) continue;
-      final verb = constantField(value, 'method')?.toStringValue();
-      final path = constantField(value, 'path')?.toStringValue();
-      final base = serviceValue == null
+      final verb = _annotationString(annotation, value, 'method', 'chopper');
+      final path = _annotationString(annotation, value, 'path', 'chopper');
+      final base = serviceValue == null || (buildBase && path == '')
           ? null
+          : buildBase
+          ? ''
           : constantField(serviceValue, 'baseUrl')?.toStringValue() ?? '';
       final names = _pathParameters(method, 'chopper', 'name');
-      final composed = path == null || base == null
+      final composed = path == null || base == null || names == null
           ? const ComposedRoute.dynamicRoute()
           : _chopperCompose(base, _substitute(path, names, replaceAll: false));
       _emit(annotation, composed, routeCallVerbs.contains(verb) ? verb : null);
@@ -1649,8 +1724,19 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
     baseRef: baseRef,
   );
 
-  /// `@Path` 어노테이션이 붙은 매개변수의 자리표시자 이름이다.
-  List<String> _pathParameters(
+  /// 어노테이션 객체 [value]의 문자열 [field]다. 빌드마다 다르면 null이다.
+  String? _annotationString(
+    Annotation annotation,
+    DartObject? value,
+    String field,
+    String package,
+  ) => _dependsOnBuild(annotation, field, package)
+      ? null
+      : constantField(value, field)?.toStringValue();
+
+  /// `@Path` 어노테이션이 붙은 매개변수의 자리표시자 이름이다. 이름이 빌드마다
+  /// 다르면 어느 자리를 채우는지 몰라 null이다.
+  List<String>? _pathParameters(
     MethodDeclaration method,
     String package,
     String field,
@@ -1660,6 +1746,7 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
       for (final annotation in parameter.metadata) {
         final value = annotation.elementAnnotation?.computeConstantValue();
         if (!isPackageConstant(value, package, 'Path')) continue;
+        if (_dependsOnBuild(annotation, field, package)) return null;
         final declared = constantField(value, field)?.toStringValue();
         final name = declared ?? parameter.name?.lexeme;
         if (name != null) names.add(name);

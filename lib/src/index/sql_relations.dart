@@ -6,6 +6,11 @@
 /// 때문이다. 관계가 아닌 세 경우(R1 함수 인자 안의 FROM, R2 같은 문장의 CTE
 /// 이름, R3 `IS [NOT] DISTINCT FROM`)도 persistence 생산자 계열의 공통 규칙과
 /// 공통 사례를 따른다. 오프셋은 Dart 문자열의 UTF-16 code unit 위치다.
+///
+/// 원본보다 넓게 읽는 자리가 있다 — `UPDATE OR <동작>`, `WITH` 절·트리거 본문의
+/// `UPDATE`, `CREATE VIRTUAL/TEMP TABLE`, 인용된 별칭, `INDEXED BY`, 괄호로 묶은
+/// 조인, escape가 아닌 `\'`다. 공통 벡터에는 아직 이 사례가 없다. 벡터가 생기면
+/// 그 기대값이 정본이다.
 library;
 
 /// SQL 어휘 하나다 — 인용된 식별자는 키워드가 아니다.
@@ -34,8 +39,26 @@ typedef SqlRelation = ({String name, int keyword});
 ///
 /// `;`는 문장 경계로, `{}`·`$`·`?`·`:`·`@` 같은 플레이스홀더 기호는 미해석
 /// 피연산자 계수를 위해 토큰으로 남긴다.
-List<SqlToken> lexSql(String text) {
+List<SqlToken> lexSql(String text) => _lex(text).tokens;
+
+/// [lexSql]과, 닫히지 않은 문자열 리터럴이 있었는지다.
+///
+/// `\'`가 escape인지는 방언마다 다르다(MySQL은 escape, SQLite·표준 SQL은 문자
+/// 그대로). escape로 읽어 리터럴이 닫히지 않으면 그 읽기가 틀린 것이므로
+/// (`LIKE ? ESCAPE '\' UNION SELECT …`) 문자 그대로 다시 읽는다.
+({List<SqlToken> tokens, bool unterminated}) _lex(String text) {
+  final escaped = _lexWith(text, backslashEscapes: true);
+  if (!escaped.unterminated || !text.contains(r'\')) return escaped;
+  final literal = _lexWith(text, backslashEscapes: false);
+  return literal.unterminated ? escaped : literal;
+}
+
+({List<SqlToken> tokens, bool unterminated}) _lexWith(
+  String text, {
+  required bool backslashEscapes,
+}) {
   final tokens = <SqlToken>[];
+  var unterminated = false;
   var i = 0;
   while (i < text.length) {
     final c = text[i];
@@ -65,7 +88,13 @@ List<SqlToken> lexSql(String text) {
       }
       i += 2;
     } else if (c == "'") {
-      i = _skipStringLiteral(text, i + 1);
+      final end = _skipStringLiteral(
+        text,
+        i + 1,
+        backslashEscapes: backslashEscapes,
+      );
+      if (end == null) unterminated = true;
+      i = end ?? text.length;
     } else {
       if (_symbolTokens.contains(c)) {
         tokens.add(SqlToken(c, quoted: false, offset: i));
@@ -73,14 +102,19 @@ List<SqlToken> lexSql(String text) {
       i++;
     }
   }
-  return tokens;
+  return (tokens: tokens, unterminated: unterminated);
 }
 
-/// 문자열 리터럴은 이름이 아니다 — `''`와 `\'`는 escape다. 닫힌 뒤 위치를 돌려준다.
-int _skipStringLiteral(String text, int start) {
+/// 문자열 리터럴은 이름이 아니다 — `''`와 ([backslashEscapes]면) `\'`는
+/// escape다. 닫힌 뒤 위치를, 닫히지 않으면 null을 돌려준다.
+int? _skipStringLiteral(
+  String text,
+  int start, {
+  required bool backslashEscapes,
+}) {
   var i = start;
   while (i < text.length) {
-    if (text[i] == r'\') {
+    if (backslashEscapes && text[i] == r'\') {
       i += 2;
       continue;
     }
@@ -91,7 +125,7 @@ int _skipStringLiteral(String text, int start) {
     if (text[i] == "'") return i + 1;
     i++;
   }
-  return i;
+  return null;
 }
 
 const _symbolTokens = {'.', ',', '(', ')', ';', '{', '}', r'$', '?', ':', '@'};
@@ -125,21 +159,25 @@ bool looksLikeSql(String text, {bool strict = false}) {
 /// 피연산자를 읽지 못한 횟수다 — `FROM {}` 같은 플레이스홀더를 사실 없이
 /// 조용히 넘기지 않기 위해서다. 같은 문장의 CTE 이름, `EXTRACT(YEAR FROM d)`
 /// 같은 함수 인자 안의 FROM, `IS [NOT] DISTINCT FROM`의 피연산자는 관계 자리가
-/// 아니므로 관계로도 미해석으로도 세지 않는다.
+/// 아니므로 관계로도 미해석으로도 세지 않는다. 닫히지 않은 문자열 리터럴은 뒤의
+/// SQL을 가리므로 미해석 하나다 — [strict]에서는 산문의 아포스트로피와 구분하려고
+/// 관계를 하나라도 읽은 텍스트에서만 센다.
 ({List<SqlRelation> relations, int unresolved}) sqlRelations(
   String text, {
   bool strict = false,
 }) {
-  final tokens = lexSql(text);
+  final (:tokens, :unterminated) = _lex(text);
   final scan = _RelationScan(tokens, strict: strict);
   for (var i = 0; i < tokens.length; i++) {
     scan.visitKeyword(i);
   }
+  if (unterminated && (!strict || scan.out.isNotEmpty)) scan.unresolved++;
   return (relations: scan.out, unresolved: scan.unresolved);
 }
 
 /// [sqlRelations]의 한 번 스캔 상태다 — 원본의 지역 변수·중첩 함수를 필드와
-/// 메서드로 옮겼다. 규칙 자체는 포트 원본과 한 줄씩 대응한다. 다만 같은 문장의
+/// 메서드로 옮겼다. 파일 머리에 적은 자리 말고는 규칙이 포트 원본과 한 줄씩
+/// 대응한다. 다만 같은 문장의
 /// 앞쪽 단어 판정과 괄호 짝은 원본처럼 키워드마다 다시 훑지 않고 한 번씩 미리
 /// 계산한다 — 결과는 같고, 큰 SQL에서 시간이 2차로 늘지 않는다. 계열 공통
 /// 규칙 R1~R3의 판정도 같은 이유로 생성자에서 한 번에 미리 계산한다.
@@ -174,6 +212,12 @@ final class _RelationScan {
   /// 문장 번호마다 그 문장에서 정의한 CTE 이름의 비교 키다(R2, [_cteKey]).
   /// CTE가 없는 문장은 항목이 없다.
   final _cteNames = <int, Set<String>>{};
+
+  /// CTE 본문을 여는 `(` 위치다 — 함수 인자 괄호로 읽지 않는다.
+  final _cteBodies = <int>{};
+
+  /// CTE 본문을 닫는 `)` 바로 다음 위치다.
+  final _cteEnds = <int>{};
   final out = <SqlRelation>[];
 
   /// 같은 키워드의 피연산자 목록 안에서만 중복을 막는 키다(`FROM a, a`).
@@ -226,8 +270,6 @@ final class _RelationScan {
   /// 함수 인자 괄호(R1)는 같은 문장 안에서만 쌓는다 — 닫히지 않은 함수 괄호가
   /// 다음 문장의 FROM까지 덮지 않게 하려는 것이다.
   void _markRelationContexts() {
-    // CTE 본문을 여는 `(` 위치다 — 함수 인자 괄호로 읽지 않는다.
-    final cteBodies = <int>{};
     // 열린 비인용 `(`마다 함수 인자 괄호인지를 쌓는다. 끝이 가장 안쪽 괄호다.
     final functionArguments = <bool>[];
     var statement = 0;
@@ -241,12 +283,12 @@ final class _RelationScan {
           functionArguments.clear();
         case '(':
           functionArguments.add(
-            !cteBodies.contains(k) && _opensFunctionArguments(k),
+            !_cteBodies.contains(k) && _opensFunctionArguments(k),
           );
         case ')':
           if (functionArguments.isNotEmpty) functionArguments.removeLast();
         case ',':
-          _recordCte(k + 1, statement, cteBodies);
+          _recordCte(k + 1, statement);
         default:
           final lower = token.text.toLowerCase();
           if (lower == 'from') {
@@ -255,18 +297,18 @@ final class _RelationScan {
             _nonRelationFrom[k] = inArguments || _isDistinctFrom(k);
           } else if (lower == 'with') {
             final name = _isWordAt(k + 1, 'recursive') ? k + 2 : k + 1;
-            _recordCte(name, statement, cteBodies);
+            _recordCte(name, statement);
           }
       }
     }
   }
 
   /// [name]에서 `name [(cols)] AS [NOT] [MATERIALIZED] (`가 시작하면 그 이름을
-  /// [statement]의 CTE 이름으로, 본문 `(` 위치를 [cteBodies]에 기록한다(R2).
+  /// [statement]의 CTE 이름으로, 본문 `(` 위치를 [_cteBodies]에 기록한다(R2).
   ///
   /// 본문 괄호는 앞 단어(`MATERIALIZED`)가 이름이어도 함수 인자가 아니다 —
   /// 그렇게 읽으면 `WITH d AS MATERIALIZED (DELETE FROM t …)`의 t를 잃는다.
-  void _recordCte(int name, int statement, Set<int> cteBodies) {
+  void _recordCte(int name, int statement) {
     if (name >= tokens.length) return;
     final token = tokens[name];
     if (!_isNameToken(token) && !(token.quoted && token.text.isNotEmpty)) {
@@ -284,7 +326,9 @@ final class _RelationScan {
     if (_isWordAt(k, 'materialized')) k++;
     if (!_isSymbol(k, '(')) return;
     _cteNames.putIfAbsent(statement, () => <String>{}).add(_cteKey(token));
-    cteBodies.add(k);
+    _cteBodies.add(k);
+    final end = _skipParens(k);
+    if (end != null) _cteEnds.add(end);
   }
 
   /// [open] 위치의 `(`가 함수 인자 괄호인지 본다(R1).
@@ -359,6 +403,11 @@ final class _RelationScan {
   /// 같은 문장 앞쪽에 INDEX·TRIGGER·POLICY가 있었는지다(CREATE ON 판정).
   late final List<bool> _createOnKindBefore = _precedingFlags(_isCreateOnKind);
 
+  /// 같은 문장 앞쪽에 TRIGGER가 있었는지다(트리거 본문 판정).
+  late final List<bool> _triggerBefore = _precedingFlags(
+    (lower) => lower == 'trigger',
+  );
+
   /// 비인용 `(` 위치마다 짝이 맞는 `)` 다음 위치다 — 닫히지 않으면 null.
   late final List<int?> _parenEnds = _matchParens(tokens);
 
@@ -366,21 +415,39 @@ final class _RelationScan {
   /// 포트 원본의 `skipParens`와 같은 값을 미리 만든 표에서 읽는다.
   int? _skipParens(int start) => _parenEnds[start];
 
-  /// [start]부터 같은 문장 안에 대문자 게이트를 통과한 단어 [word]가 있는지 본다.
-  bool segmentAfterHas(int start, String word) => tokens
-      .skip(start)
-      .takeWhile((token) => token.text != ';')
-      .any(
-        (token) =>
-            !token.quoted && token.text.toLowerCase() == word && upperOk(token),
-      );
+  /// 위치마다 같은 문장 뒤쪽에 대문자 게이트를 통과한 SET이 있는지다. `UPDATE`마다
+  /// 문장 끝까지 다시 훑지 않게 뒤에서부터 한 번에 누적한다.
+  late final List<bool> _setAfter = () {
+    final flags = List.filled(tokens.length, false);
+    var found = false;
+    for (var k = tokens.length - 1; k >= 0; k--) {
+      flags[k] = found;
+      if (tokens[k].text == ';') {
+        found = false;
+      } else if (_isWordAt(k, 'set') && upperOk(tokens[k])) {
+        found = true;
+      }
+    }
+    return flags;
+  }();
+
+  /// [i]의 `UPDATE`가 문장을 여는 자리인지 본다 — 문장 머리, CTE 본문의 머리,
+  /// CTE 정의 바로 뒤, 트리거 본문의 `BEGIN` 바로 뒤다. `FOR UPDATE`·`ON UPDATE`·
+  /// `DO UPDATE SET`은 아니다.
+  bool _opensUpdate(int i) =>
+      stmtHead[i] ||
+      _cteBodies.contains(i - 1) ||
+      _cteEnds.contains(i) ||
+      (_isWordAt(i - 1, 'begin') &&
+          stmtVerb[i] == 'create' &&
+          _triggerBefore[i]);
 
   /// 키워드 토큰이 현재 문맥에서 관계 자리를 여는지 판정한다.
   bool _fires(int i, String word, bool grantStmt) {
     switch (word) {
       // 산문 "update the .."·upsert의 `DO UPDATE SET`을 막는다.
       case 'update':
-        return stmtHead[i] && segmentAfterHas(i + 1, 'set');
+        return _opensUpdate(i) && _setAfter[i];
       case 'truncate':
         return stmtHead[i];
       // "merged the branch into main" 같은 산문을 막는다.
@@ -405,13 +472,15 @@ final class _RelationScan {
     }
   }
 
-  /// `table` 토큰은 직전 비인용 식별자가 DDL 동사일 때만 키워드다.
+  /// `table` 토큰은 직전 비인용 식별자가 DDL 동사일 때만 키워드다. 동사와
+  /// `table` 사이의 `TEMP`·`VIRTUAL` 같은 종류어는 건너뛴다.
   bool _tableKeywordContext(int i) {
     for (var k = i - 1; k >= 0; k--) {
       if (!_isNameToken(tokens[k])) continue;
       if (strict && tokens[k].text != tokens[k].text.toUpperCase()) {
         return false;
       }
+      if (_tableKinds.contains(tokens[k].text.toLowerCase())) continue;
       return const {
         'alter',
         'drop',
@@ -448,6 +517,13 @@ final class _RelationScan {
         _isNameModifier(tokens[j].text, afterTruncate: word == 'truncate')) {
       consumed[j] = true;
       j++;
+    }
+    // SQLite `UPDATE OR IGNORE t`의 충돌 처리 동작이다.
+    if (word == 'update' &&
+        _isWordAt(j, 'or') &&
+        _conflictActions.any((action) => _isWordAt(j + 1, action))) {
+      consumed[j] = consumed[j + 1] = true;
+      j += 2;
     }
     if (word == 'on' && grantStmt) {
       final next = _skipGrantObjectKind(j);
@@ -500,23 +576,36 @@ final class _RelationScan {
     return null;
   }
 
-  /// 쉼표로 이어지는 피연산자 목록(`FROM a, b`)을 읽는다 — 괄호 피연산자는
+  /// 쉼표로 이어지는 피연산자 목록(`FROM a, b`)을 읽는다 — 하위 질의 괄호는
   /// 통째로 건너뛰고(안쪽 관계는 그 안의 키워드가 읽는다) 별칭은 삼킨다.
+  ///
+  /// `FROM`·`JOIN` 뒤에서 하위 질의가 아닌 괄호는 조인을 묶은 것이다
+  /// (`FROM (a JOIN b), c`). 첫 관계에는 키워드가 없으므로 괄호 안으로 들어가 읽고,
+  /// 목록이 끝나면 닫는 괄호 뒤에서 이어 읽는다.
   void _readOperands(
     int start,
     SqlToken keyword, {
     required bool bufferedGrant,
   }) {
     final buffer = <String>[];
+    final joins = const {'from', 'join'}.contains(keyword.text.toLowerCase());
+    // 들어간 조인 괄호마다 닫는 괄호 다음 위치다.
+    final groups = <int>[];
     var j = start;
     var endPos = j;
     while (j < tokens.length) {
-      int operandEnd;
+      // null이면 이 자리의 이름을 읽지 못했다.
+      int? operandEnd;
       if (_isSymbol(j, '(')) {
         final next = _skipParens(j);
         if (next == null) {
           unresolved++; // 닫히지 않은 괄호.
           break;
+        }
+        if (joins && !_subqueryHeads.any((head) => _isWordAt(j + 1, head))) {
+          groups.add(next);
+          j++;
+          continue;
         }
         operandEnd = next;
       } else {
@@ -529,19 +618,17 @@ final class _RelationScan {
               _isNameToken(tokens[j]) &&
               _isClauseWord(tokens[j].text);
           if (!clauseNext) unresolved++;
-          break;
-        }
-        for (var c = j; c < read.next; c++) {
-          consumed[c] = true;
-        }
-        if (const {'from', 'join'}.contains(keyword.text.toLowerCase()) &&
-            _isSymbol(read.next, '(')) {
+        } else if (joins && _isSymbol(read.next, '(')) {
+          for (var c = j; c < read.next; c++) {
+            consumed[c] = true;
+          }
           // 함수의 내부 관계를 추측하지 않고 미해석 근거를 남긴다.
           unresolved++;
-          final end = _skipParens(read.next);
-          if (end == null) break;
-          operandEnd = end;
+          operandEnd = _skipParens(read.next);
         } else {
+          for (var c = j; c < read.next; c++) {
+            consumed[c] = true;
+          }
           // R2: 같은 문장의 CTE 이름은 관계가 아니라 내지 않는다. 소비·별칭·쉼표
           // 목록 진행은 그대로 두어 뒤의 스캔이 바뀌지 않게 한다.
           if (!_isCteName(j, read.next)) {
@@ -554,7 +641,11 @@ final class _RelationScan {
           operandEnd = read.next;
         }
       }
-      final k = _skipAlias(operandEnd);
+      var k = operandEnd == null ? null : _skipAlias(operandEnd);
+      while (groups.isNotEmpty && (k == null || !_isSymbol(k, ','))) {
+        k = _skipAlias(groups.removeLast());
+      }
+      if (k == null) break;
       endPos = k;
       if (_isSymbol(k, ',')) {
         j = k + 1;
@@ -569,24 +660,39 @@ final class _RelationScan {
     }
   }
 
-  /// `AS alias` 또는 쉼표 직전 별칭(`FROM users u, ..`)을 건너뛴다.
+  /// `AS alias` 또는 쉼표 직전 별칭(`FROM users u, ..`)과, SQLite의 색인 지정
+  /// (`INDEXED BY i`, `NOT INDEXED`)을 건너뛴다.
   int _skipAlias(int operandEnd) {
+    bool names(int index) =>
+        index < tokens.length &&
+        (tokens[index].quoted || _isNameToken(tokens[index]));
     var k = operandEnd;
-    if (k < tokens.length &&
-        !tokens[k].quoted &&
-        tokens[k].text.toLowerCase() == 'as' &&
-        k + 1 < tokens.length &&
-        _isNameToken(tokens[k + 1])) {
+    if (_isWordAt(k, 'as') && names(k + 1)) {
       k += 2;
-    } else if (k < tokens.length &&
-        _isNameToken(tokens[k]) &&
-        _isSymbol(k + 1, ',')) {
-      k += 1;
+    } else if (_isWordAt(k, 'as') && _isSymbol(k + 1, ',')) {
+      k += 1; // `AS 'x'` — 문자열 리터럴은 토큰이 아니다.
+    } else if (names(k) &&
+        (_isSymbol(k + 1, ',') || _indexHintEnd(k + 1) != k + 1)) {
+      if (_indexHintEnd(k) == k) k += 1;
     }
+    k = _indexHintEnd(k);
     for (var c = operandEnd; c < k; c++) {
       consumed[c] = true;
     }
     return k;
+  }
+
+  /// [index]에서 시작하는 색인 지정의 다음 위치다. 없으면 [index] 그대로다.
+  int _indexHintEnd(int index) {
+    if (_isWordAt(index, 'not') && _isWordAt(index + 1, 'indexed')) {
+      return index + 2;
+    }
+    final named =
+        _isWordAt(index, 'indexed') &&
+        _isWordAt(index + 1, 'by') &&
+        index + 2 < tokens.length &&
+        (tokens[index + 2].quoted || _isNameToken(tokens[index + 2]));
+    return named ? index + 3 : index;
   }
 
   /// GRANT 피연산자 뒤가 TO·FROM·`;`·끝이어야 산문이 아닌 GRANT 형태다.
@@ -603,6 +709,14 @@ final class _RelationScan {
     }
   }
 }
+
+/// DDL 동사와 `TABLE` 사이에 올 수 있는 테이블 종류어다.
+const _tableKinds = {
+  'virtual', 'temp', 'temporary', 'unlogged', 'global', 'local', //
+};
+
+/// SQLite `UPDATE OR` 뒤의 충돌 처리 동작이다.
+const _conflictActions = {'rollback', 'abort', 'replace', 'fail', 'ignore'};
 
 const _grantTableKinds = {'table', 'tables', 'view', 'materialized'};
 const _grantNonTableKinds = {

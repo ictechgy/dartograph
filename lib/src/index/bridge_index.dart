@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:analyzer/dart/analysis/results.dart';
 import 'package:analyzer/dart/analysis/utilities.dart';
 import 'package:analyzer/dart/ast/ast.dart';
 import 'package:analyzer/dart/ast/visitor.dart';
@@ -9,10 +10,13 @@ import 'package:path/path.dart' as p;
 import 'package:yaml/yaml.dart';
 
 import '../core/config_source.dart' show InputRejectedException;
+import '../core/test_source.dart' show isTestSourceUri;
 import 'bounded_resource_provider.dart' show readAnalysisInputSync;
 import 'project_files.dart';
+import 'type_hierarchy.dart';
 
 part 'bridge_constants.dart';
+part 'bridge_project.dart';
 
 /// Flutter 플랫폼 채널 구문 사실과 실제 동적 이름 개수다.
 final class BridgeIndexResult {
@@ -89,37 +93,26 @@ BridgeIndexResult indexBridges(
     linkedDirectories: linkedDirectories,
   ).toList();
   final constantResolver = _SourceStringConstants(root, files);
-  for (final entity in files) {
-    final relative = p.posix.joinAll(
-      p.relative(entity.path, from: pathBase).split(p.separator),
-    );
-    _rejectControlCharacters(relative);
-    // analyzer와 같은 읽기 경계다(장치·FIFO·64 MiB 초과는 분석 실패).
-    final source = readAnalysisInputSync(entity);
-    final parsed = parseString(
-      content: source,
-      path: entity.path,
-      throwIfDiagnostics: false,
-    );
-    if (parsed.errors.isNotEmpty) parseErrorFiles++;
-    // FFI/JNI interop은 채널 조인 범위 밖이므로 fact가 아니라 파일 수준
-    // 관측으로만 센다. 채널 import 여부와 무관하게 세어야 하므로 조기
-    // continue보다 앞에 둔다.
-    if (_hasFfiInteropImport(parsed.unit)) ffiInteropFiles++;
-    if (_hasFlutterServicesReexport(parsed.unit)) {
-      flutterServicesReexports++;
-    }
-    if (_hasConditionalFlutterServicesImport(parsed.unit)) {
-      conditionalFlutterImports++;
-      continue;
-    }
-    final flutterPrefixes = {
-      for (final type in _flutterChannelTypes)
-        type: _flutterServicesPrefixes(parsed.unit, type),
-    };
-    if (flutterPrefixes.values.every((prefixes) => prefixes.isEmpty)) continue;
-    sawFlutterServicesImport = true;
+  // 필드·최상위 변수의 값은 그것을 바꿀 수 있는 선언이 모두 보인 뒤에야 믿을 수
+  // 있다. 제품 파일은 테스트 소스가 바꾸는 값을 무시한다.
+  final packageName = constantResolver._rootPackageName;
+  final everyBinding = _ProjectBindings(root.path, packageName);
+  final productBinding = _ProjectBindings(root.path, packageName);
+  final testSources = _TestSources(root.path);
+  final scans =
+      <({File file, _FileBindings bindings, _BridgeVisitor visitor})>[];
+  // `send`는 흔한 이름이라, 채널 타입을 쓴 파일을 import한 파일에서만 센다.
+  final unprovenSends = <String, int>{};
+  final messageChannelUnits = <String>{};
 
+  _BridgeVisitor scan(
+    File entity,
+    String relative,
+    String source,
+    ParseStringResult parsed,
+    Map<String, Set<String?>> flutterPrefixes, {
+    _Unsettled? unsettled,
+  }) {
     final rootNames = _topLevelNameSummary(parsed.unit);
     final constants = _topLevelStringConstants(
       parsed.unit,
@@ -136,6 +129,7 @@ BridgeIndexResult indexBridges(
     // 채널 변수의 초기값 신뢰 게이트 — mutable 최상위 변수·필드는 유닛 어디서든
     // 다시 대입될 수 있어 재대입 관측 없이는 초기값을 믿지 못한다.
     final assignedNames = _assignedNamesIn(parsed.unit);
+    if (unsettled != null) assignedNames.bare.addAll(unsettled.roots);
     final rootDeclaredNames = rootNames.names;
     final rootChannels = _topLevelChannels(
       parsed.unit,
@@ -167,8 +161,95 @@ BridgeIndexResult indexBridges(
       importedConstant,
       messages: messages,
       events: events,
+      unsettled: unsettled,
     );
     parsed.unit.accept(visitor);
+    return visitor;
+  }
+
+  for (final entity in files) {
+    final relative = p.posix.joinAll(
+      p.relative(entity.path, from: pathBase).split(p.separator),
+    );
+    _rejectControlCharacters(relative);
+    // analyzer와 같은 읽기 경계다(장치·FIFO·64 MiB 초과는 분석 실패).
+    final source = readAnalysisInputSync(entity);
+    final parsed = parseString(
+      content: source,
+      path: entity.path,
+      throwIfDiagnostics: false,
+    );
+    if (parsed.errors.isNotEmpty) parseErrorFiles++;
+    // FFI/JNI interop은 채널 조인 범위 밖이므로 fact가 아니라 파일 수준
+    // 관측으로만 센다. 채널 import 여부와 무관하게 세어야 하므로 조기
+    // continue보다 앞에 둔다.
+    if (_hasFfiInteropImport(parsed.unit)) ffiInteropFiles++;
+    everyBinding.collect(parsed.unit, entity.path);
+    if (!testSources.contains(entity.path)) {
+      productBinding.collect(parsed.unit, entity.path);
+    }
+    if (_hasFlutterServicesReexport(parsed.unit)) {
+      flutterServicesReexports++;
+    }
+    if (_hasConditionalFlutterServicesImport(parsed.unit)) {
+      conditionalFlutterImports++;
+      continue;
+    }
+    final flutterPrefixes = _flutterPrefixes(parsed.unit);
+    if (flutterPrefixes.values.every((prefixes) => prefixes.isEmpty)) {
+      final calls = _UnprovenCalls(
+        messages
+            ? const {'send'}
+            : events
+            ? const {'receiveBroadcastStream'}
+            : _methodInvocationNames,
+      );
+      parsed.unit.accept(calls);
+      if (messages) {
+        if (calls.count > 0) unprovenSends[entity.path] = calls.count;
+      } else if (events) {
+        unresolvedAuxCalls += calls.count;
+      } else {
+        unresolvedReceiverInvocations += calls.count;
+      }
+      continue;
+    }
+    sawFlutterServicesImport = true;
+    if (messages && flutterPrefixes[auxChannelType]!.isNotEmpty) {
+      final mention = _TypeMention(auxChannelType);
+      parsed.unit.accept(mention);
+      if (mention.found) {
+        messageChannelUnits.add(TypeHierarchy.unitKey(entity.path));
+      }
+    }
+
+    scans.add((
+      file: entity,
+      bindings: _FileBindings(parsed.unit, entity.path),
+      visitor: scan(entity, relative, source, parsed, flutterPrefixes),
+    ));
+  }
+  for (final (:file, :bindings, visitor: first) in scans) {
+    final project = testSources.contains(file.path)
+        ? everyBinding
+        : productBinding;
+    final unsettled = project.unsettled(bindings);
+    var visitor = first;
+    if (unsettled != null) {
+      final parsed = parseString(
+        content: first.source,
+        path: file.path,
+        throwIfDiagnostics: false,
+      );
+      visitor = scan(
+        file,
+        first.path,
+        first.source,
+        parsed,
+        first.flutterPrefixes,
+        unsettled: unsettled,
+      );
+    }
     facts.addAll(visitor.facts);
     dynamicMethodNames += visitor.dynamicMethodNames;
     unresolvedReceiverInvocations += visitor.unresolvedReceiverInvocations;
@@ -179,6 +260,12 @@ BridgeIndexResult indexBridges(
     unscannedBasicMessageChannels += visitor.unscannedBasicMessageChannels;
     dynamicAuxChannels += visitor.dynamicAuxChannels;
     unresolvedAuxCalls += visitor.unresolvedAuxCalls;
+  }
+  for (final MapEntry(key: path, value: count) in unprovenSends.entries) {
+    final visible = everyBinding.types.visibleUnits(
+      TypeHierarchy.unitKey(path),
+    );
+    if (visible.any(messageChannelUnits.contains)) unresolvedAuxCalls += count;
   }
   facts.sort(_compareFacts);
   final dynamicChannels = facts
@@ -316,6 +403,7 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
     this._rootStringConstant, {
     required this.messages,
     required this.events,
+    this.unsettled,
   }) : _declaredNameScopes = [rootDeclaredNames],
        _stringConstantScopes = [rootConstants],
        _channelScopes = [rootChannels],
@@ -327,6 +415,9 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   final Map<String, Set<String?>> flutterPrefixes;
   final bool messages;
   final bool events;
+
+  /// 다른 선언이 바꿀 수 있어 값을 믿지 않는 필드다. 첫 스캔에서는 null이다.
+  final _Unsettled? unsettled;
 
   /// opt-in된 보조 채널 추출이 켜져 있는지. 두 transport 문서는 동시에 만들지
   /// 않으므로(messages/events 동시 설정은 indexBridges가 거부) 하나의 플래그로
@@ -391,7 +482,11 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   void visitClassDeclaration(ClassDeclaration node) {
     _visitDeclarationScope(
       () => super.visitClassDeclaration(node),
-      () => _prescanFields(node.body.members, node.namePart),
+      () => _prescanFields(
+        node.body.members,
+        header: node.namePart,
+        type: typeDeclarationName(node),
+      ),
       ownsAuxFields: true,
     );
   }
@@ -400,7 +495,7 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   void visitMixinDeclaration(MixinDeclaration node) {
     _visitDeclarationScope(
       () => super.visitMixinDeclaration(node),
-      () => _prescanFields(node.body.members),
+      () => _prescanFields(node.body.members, type: typeDeclarationName(node)),
       ownsAuxFields: true,
     );
   }
@@ -409,7 +504,11 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   void visitEnumDeclaration(EnumDeclaration node) {
     _visitDeclarationScope(
       () => super.visitEnumDeclaration(node),
-      () => _prescanFields(node.body.members, node.namePart),
+      () => _prescanFields(
+        node.body.members,
+        header: node.namePart,
+        type: typeDeclarationName(node),
+      ),
       ownsAuxFields: true,
     );
   }
@@ -427,7 +526,11 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   void visitExtensionTypeDeclaration(ExtensionTypeDeclaration node) {
     _visitDeclarationScope(
       () => super.visitExtensionTypeDeclaration(node),
-      () => _prescanFields(node.body.members, node.namePart),
+      () => _prescanFields(
+        node.body.members,
+        header: node.namePart,
+        type: typeDeclarationName(node),
+      ),
       ownsAuxFields: true,
     );
   }
@@ -482,7 +585,12 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   /// `C(String name) : ch = MethodChannel(name)`의 `name`은 최상위 상수가 아니다.
   ///
   /// [header]는 선언의 머리다. 머리의 생성자 매개변수도 본문 범위에 이름을 들인다.
-  void _prescanFields(List<ClassMember> members, [ClassNamePart? header]) {
+  /// [type]은 하위 타입을 가질 수 있는 선언의 이름이다.
+  void _prescanFields(
+    List<ClassMember> members, {
+    ClassNamePart? header,
+    String? type,
+  }) {
     // 선언 머리의 생성자가 들이는 이름도 바깥의 같은 이름을 가린다. extension
     // type의 표현 필드(`extension type C(String name)`)와 머리 생성자의 선언
     // 매개변수(`class C(final String name)`)는 그 타입의 인스턴스 getter고, 선언하지
@@ -506,8 +614,15 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
     final variables = <VariableDeclaration>[];
     for (final field in members.whereType<FieldDeclaration>()) {
       for (final variable in field.fields.variables) {
-        _declare(variable.name.lexeme);
-        variables.add(variable);
+        final name = variable.name.lexeme;
+        _declare(name);
+        // 하위 타입이 재정의한 필드는 getter처럼 값을 따라갈 수 없다.
+        if (!field.isStatic &&
+            (unsettled?.overridden.contains((type, name)) ?? false)) {
+          _opaqueNameScopes.last.add(name);
+        } else {
+          variables.add(variable);
+        }
       }
     }
     for (final variable in variables) {
@@ -519,16 +634,16 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
     }
     for (final variable in variables) {
       final name = variable.name.lexeme;
-      final written =
-          enclosing.names.contains(name) ||
-          _assignedNames.fields.contains(name);
+      final writtenOutside =
+          _assignedNames.fields.contains(name) ||
+          (unsettled?.written.contains((type, name)) ?? false);
+      final written = enclosing.names.contains(name) || writtenOutside;
       if (variable.initializer != null) {
         if (variable.isFinal || variable.isConst || !written) {
           final channel = _channelCreatedBy(variable.initializer);
           if (channel != null) _channelScopes.last[name] = channel;
         }
-      } else if (!_assignedNames.fields.contains(name) &&
-          !enclosing.shadowed.contains(name)) {
+      } else if (!writtenOutside && !enclosing.shadowed.contains(name)) {
         final writes = enclosing.writes[name];
         final write = writes != null && writes.length == 1
             ? writes.single
@@ -538,13 +653,10 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
             : null;
         if (channel != null) _channelScopes.last[name] = channel;
       }
-      if (variable.isFinal ||
-          variable.isConst ||
-          (!enclosing.names.contains(variable.name.lexeme) &&
-              !_assignedNames.fields.contains(variable.name.lexeme))) {
+      if (variable.isFinal || variable.isConst || !written) {
         final auxChannel = _auxChannelCreatedBy(variable.initializer);
         if (auxChannel != null) {
-          _auxChannelScopes.last[variable.name.lexeme] = auxChannel;
+          _auxChannelScopes.last[name] = auxChannel;
         }
       }
     }
@@ -1182,13 +1294,17 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
   @override
   void visitVariableDeclaration(VariableDeclaration node) {
     _declare(node.name.lexeme);
+    final isField = _isFieldVariable(node);
+    if (isField && _opaqueNameScopes.last.contains(node.name.lexeme)) {
+      super.visitVariableDeclaration(node);
+      return;
+    }
     _recordStringConstant(node);
     // mutable 필드는 _prescanFields의 재대입 게이트가 판정하므로 여기서는
     // final/const만 통과시킨다. 최상위 mutable 변수는 prescan과 같은 게이트를
     // 다시 적용한다 — live 방문이 게이트를 우회해 재등록하는 것을 막는다.
     // 지역 변수는 _assignAuxChannel이 같은 스코프를 갱신하므로 게이트가 없어도
     // 초기값이 stale로 남지 않는다.
-    final isField = _isFieldVariable(node);
     final isReassignedTopLevel =
         !isField &&
         _isTopLevelVariable(node) &&
@@ -2160,6 +2276,9 @@ class _AssignedNames extends RecursiveAstVisitor<void> {
   /// 초기값 신뢰를 막는다. `this.x =`는 enclosing 귀속이라 여기에 넣지 않는다.
   final Set<String> fields = {};
 
+  /// `p.x =`의 이름이다 — `p`가 import prefix면 다른 라이브러리의 최상위 변수다.
+  final Set<String> prefixed = {};
+
   @override
   void visitAssignmentExpression(AssignmentExpression node) {
     final left = node.leftHandSide;
@@ -2174,8 +2293,20 @@ class _AssignedNames extends RecursiveAstVisitor<void> {
       }
     } else if (left is PrefixedIdentifier) {
       fields.add(left.identifier.name);
+      if (_mayBeImportPrefix(left)) prefixed.add(left.identifier.name);
     }
     super.visitAssignmentExpression(node);
+  }
+
+  /// part 파일의 prefix는 호스트가 선언하므로 모두 후보다.
+  static bool _mayBeImportPrefix(PrefixedIdentifier node) {
+    final directives = node.thisOrAncestorOfType<CompilationUnit>()!.directives;
+    return directives.any(
+      (directive) =>
+          directive is PartOfDirective ||
+          directive is ImportDirective &&
+              directive.prefix?.name == node.prefix.name,
+    );
   }
 
   @override
@@ -2547,6 +2678,11 @@ Set<String?> _flutterServicesPrefixes(CompilationUnit unit, String type) => unit
     )
     .map((directive) => directive.prefix?.name)
     .toSet();
+
+Map<String, Set<String?>> _flutterPrefixes(CompilationUnit unit) => {
+  for (final type in _flutterChannelTypes)
+    type: _flutterServicesPrefixes(unit, type),
+};
 
 bool _exposesName(NodeList<Combinator> combinators, String name) {
   final hidden = combinators.whereType<HideCombinator>().any(
