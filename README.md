@@ -58,13 +58,13 @@ agent-queryable MCP surface in one tool.
 
 ## Install
 
-This checkout targets **0.18.0**. Confirm the matching package on [pub.dev](https://pub.dev/packages/dartograph). See the [changelog](CHANGELOG.md) for redirecting-factory cycle changes and the `cycles --strict --level file` option for library-level gates.
+This checkout targets **0.18.1**. Confirm the matching package on [pub.dev](https://pub.dev/packages/dartograph). See the [changelog](CHANGELOG.md) for redirecting-factory cycle changes and the `cycles --strict --level file` option for library-level gates.
 
 dartograph is a pure Dart CLI and does not require the Flutter SDK. It runs on
 Dart SDK 3.11 or later.
 
 ```bash
-dart pub global activate dartograph 0.18.0
+dart pub global activate dartograph 0.18.1
 # or, on Dart 3.11+, an AOT-compiled install:
 dart install dartograph
 dartograph --version
@@ -247,9 +247,9 @@ Full arguments, output formats, exit codes, and CI examples live in
   installs. With an empty `version`, every run installs the latest release on
   pub.dev and the action prints a notice.
   ```yaml
-  - uses: ictechgy/dartograph@<commit-sha> # v0.18.0
+  - uses: ictechgy/dartograph@<commit-sha> # v0.18.1
     with:
-      version: 0.18.0
+      version: 0.18.1
       command: dead
       args: --format sarif
       output-file: dead.sarif
