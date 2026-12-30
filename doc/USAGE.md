@@ -377,8 +377,9 @@ limitation으로 파일 수와 루트 기준 경로순 앞의 세 경로를 알�
 것을 고른다. 이들은 죽은 코드가 아니라(삭제하면 테스트가 깨진다) "테스트가 유일한 호출자"
 라는 관측이므로 `info` 심각도로 보고되고 **finding이 있어도 종료 코드 0**이다(빌드를 실패
 시키지 않는다). 테스트 디렉터리 내부 선언과 `@visibleForTesting` 프로덕션 선언(테스트
-디렉터리 밖이라 루트로 남음)은 보수적으로 답에서 제외한다. 단일 대상 질의인 `--explain`,
-dead finding을 억제하는 `--baseline`과는 결합하지 않으며 `--since`·`--format`은 허용한다.
+디렉터리 밖이라 루트로 남음)은 보수적으로 답에서 제외한다. `toJson()` 루트(`jsonProtocol`)는
+그 타입이 테스트 밖에서 살아 있을 때만 켜므로 테스트만 만드는 모델도 답에 든다. 단일 대상
+질의인 `--explain`, dead finding을 억제하는 `--baseline`과는 결합하지 않으며 `--since`·`--format`은 허용한다.
 
 `dead --report-redundant-public`도 다른 질문을 답한다: 살아 있는 **공개 선언**(이름이
 `_`로 시작하지 않는다) 중 들어오는 사용 참조가 전부 자기 라이브러리 안에서 시작하는
@@ -398,8 +399,9 @@ override, `<unnamed-extension@…>` 마커는 보수적으로 제외한다. 단�
 때만**(인스턴스화·타입 참조·살아 있는 하위 타입의 상속·다른 루트 멤버) 켜고, 켜진 루트가
 새 타입을 살리면 고정점까지 다시 계산한다(RTA 방식). 기본 루트로는 살아 있지만 이 조건부
 루트로는 미도달인 **선언**을 `info` 심각도로 보고하고 **finding이 있어도 종료 코드 0**이다.
-파일은 보고하지 않는다. 근거(`retentionRootsChecked`)는 기본 분석에서 그 선언에 도달한 재정의
-루트 하나다. 같은 멤버에 붙은 `@pragma('vm:entry-point')`·JS/FFI binding·`@visibleForTesting`
+파일은 보고하지 않는다. 근거(`retentionRootsChecked`)는 기본 분석에서 그 선언을 살린 재정의
+또는 `toJson()` 루트 하나다. `retained_names`·`retained_files`가 맞은 멤버는 조건 없이 켠다.
+같은 멤버에 붙은 `@pragma('vm:entry-point')`·JS/FFI binding·`@visibleForTesting`
 annotation은 `@override`보다 우선하는 보존 근거라 조건 없이 루트로 남는다. 리플렉션이나
 외부 코드만 인스턴스를 만드는 타입은 그래프에 보이지 않으므로 이 리포트에 나올 수 있다 —
 삭제 권고가 아니라 검토 목록이다. `--closed-app`과 결합할 수 있고, 다른 리포트와의 동시 사용,
@@ -505,8 +507,10 @@ name)`)와 머리 생성자의 매개변수도 그렇다. 물려받은 멤버는
 생성, `await`, `yield`다 — getter·setter·연산자가 필드를 다시 쓰는 경우는 보지 못한다.
 스캔한 소스의 하위 타입이 재정의할 수 있는 인스턴스 필드(판정은 `schema`와 같다)와, 다른
 파일이 같은 이름을 다시 쓰는 mutable 필드·최상위 변수의 채널도 믿지 않는다. 다른 파일의
-`obj.ch = …`는 `obj`의 타입을 모르므로 이름만 같아도 쓰기로 본다. `_x`는 같은 라이브러리
-안에서만 따진다. 제품 파일은 테스트 소스(`test/`·`integration_test/`)의 재정의와 쓰기를
+`obj.ch = …`는 `obj`의 타입을 모르므로 이름만 같아도 쓰기로 본다. 최상위 변수의 `ch = …`와
+`a.ch = …`는 그 이름이나 접두사로 선언한 파일을 가져올 수 있는 라이브러리의 쓰기만 센다
+(조건부 import는 모든 갈래를 본다). 지역 변수와 매개변수에 하는 대입은 세지 않는다. `_x`는
+같은 라이브러리 안에서만 따진다. 제품 파일은 테스트 소스(`test/`·`integration_test/`)의 재정의와 쓰기를
 무시한다. 스캔하지 않은 패키지의 하위 타입과 쓰기는 보지 못한다.
 `bridges --events`는 같은 opt-in 형태로 EventChannel `receiveBroadcastStream`
 호출만 bridge-facts v2(`transport: event-channel`, `kind: stream-listen`)로 낸다.
@@ -1271,7 +1275,8 @@ thresholds:
   것으로 본다. dup 발견은 범위 밖 인스턴스를 걸러 위치가 둘 미만이면 내지 않는다.
   범위 좁힘이 활성이면 `include-exclude:` 한계가 보고에 실린다.
 - `retained_*`로 늘어난 보존 루트는 `configuredRetention` 사유를 갖고
-  `retention-config:` 한계로 집계된다. 이 키들은 분석 의미를 바꾸므로 캐시
+  `retention-config:` 한계로 집계된다. 재정의 멤버나 `toJson()`이 이미 루트면 그
+  사유를 유지하고 집계에는 든다. 이 키들은 분석 의미를 바꾸므로 캐시
   identity에 포함된다.
 - 모르는 최상위 키는 `config-unknown-keys:` 한계로 보고한다 — 오타가 조용히
   무시되지 않는다. 비어 있는 목록·비문자열 항목·잘못된 thresholds 타입·모르는

@@ -13,12 +13,27 @@ import 'package:analyzer/dart/element/element.dart';
 /// import·export 지시문 하나다. [target]은 analyzer가 고른 라이브러리다.
 typedef _Directive = ({
   LibraryElement? target,
+  String? prefix,
   bool configured,
   List<Combinator> combinators,
 });
 
 /// 이름이 라이브러리에 어떻게 들어오는지다.
 enum _Provision { none, fixed, configured }
+
+/// 식에 쓰인 선언 하나와 그것을 가리킨 방법이다.
+///
+/// [byName]이면 최상위 이름을 직접 적은 자리고 [prefix]는 거기 붙인 import
+/// 접두사다. 같은 라이브러리를 조건부로도 조건 없이도 import할 수 있어, 이 자리가
+/// 실제로 쓴 import는 접두사로만 가려진다. 멤버처럼 이름으로 import를 고르지 않은
+/// 자리는 [byName]이 거짓이고, [root]는 그 수신 사슬의 맨 앞에서 최상위 이름을
+/// 적은 자리다.
+typedef _Reference = ({
+  Element element,
+  bool byName,
+  String? prefix,
+  ({Element element, String? prefix})? root,
+});
 
 /// 빌드 설정(`-D` 정의, 조건부 import·export)에 따라 달라지는 값을 가려낸다.
 ///
@@ -32,11 +47,16 @@ final class BuildDependence {
   /// 조건부 지시문이 고른 라이브러리다.
   final _configuredTargets = <LibraryElement>{};
 
-  /// 유닛이 선언한 const 생성자다.
-  final _constructors = <Element, ConstructorDeclaration>{};
+  /// 유닛이 선언한 const 생성자와, 그 생성자가 읽는 식을 담은 노드다.
+  final _constructors = <Element, List<AstNode>>{};
+
+  /// 유닛을 모은 라이브러리다.
+  final _collected = <LibraryElement>{};
 
   final _constants = <VariableElement, bool>{};
-  final _configured = <(LibraryElement, Element), bool>{};
+  final _constructorVerdicts = <Element, bool>{};
+  final _imported = <(LibraryElement, Element, String?), _Provision>{};
+  final _importedAnyhow = <(LibraryElement, Element), Set<_Provision>>{};
 
   static const _maxDepth = 64;
 
@@ -44,6 +64,7 @@ final class BuildDependence {
   void collect(CompilationUnit unit) {
     final library = unit.declaredFragment?.element;
     if (library == null) return;
+    _collected.add(library);
     for (final directive in unit.directives.whereType<NamespaceDirective>()) {
       final target = switch (directive) {
         ImportDirective() => directive.libraryImport?.importedLibrary,
@@ -54,6 +75,7 @@ final class BuildDependence {
       final directives = directive is ImportDirective ? _imports : _exports;
       directives.putIfAbsent(library, () => []).add((
         target: target,
+        prefix: directive is ImportDirective ? directive.prefix?.name : null,
         configured: configured,
         combinators: directive.combinators,
       ));
@@ -64,10 +86,16 @@ final class BuildDependence {
   /// [reference]가 조건부 import·export가 고른 선언을 거치는지다.
   bool isConfiguredReference(Expression reference) {
     final library = _libraryOf(reference);
-    if (library == null) return false;
+    return library != null && _namesConfigured(reference, library);
+  }
+
+  /// [node]에 적힌 이름이 조건부 import·export가 고른 선언인지다.
+  bool _namesConfigured(AstNode node, LibraryElement library) {
     final finder = _References();
-    reference.accept(finder);
-    return finder.elements.any((element) => _isConfigured(library, element));
+    node.accept(finder);
+    return finder.references.any(
+      (reference) => _isConfigured(library, reference),
+    );
   }
 
   /// 상수 [variable]의 값이 빌드 설정에 따라 달라지는지다.
@@ -86,12 +114,14 @@ final class BuildDependence {
   ) {
     final library = _libraryOf(annotation);
     if (library == null) return false;
+    // `@cfg.api`·`@cfg.EnvApi()` — 어노테이션 이름 자체가 빌드마다 다른 선언일 수
+    // 있다.
+    if (_namesConfigured(annotation.name, library)) return true;
     final arguments = annotation.arguments;
     final element = annotation.element?.baseElement;
     if (arguments == null) {
       final variable = element is GetterElement ? element.variable : element;
-      if (variable is! VariableElement) return false;
-      return _isConfigured(library, variable) ||
+      return variable is VariableElement &&
           _objectFieldDepends(variable, field, package);
     }
     return _argumentsDepend(arguments, element, library, field, package);
@@ -157,15 +187,15 @@ final class BuildDependence {
     final finder = _References();
     node.accept(finder);
     return finder.readsEnvironment ||
-        finder.elements.any(
-          (element) =>
-              _isConfigured(library, element) ||
+        finder.references.any((reference) {
+          final element = reference.element;
+          return _isConfigured(library, reference) ||
               (element is VariableElement &&
                   element.isConst &&
                   _constantDepends(element, depth + 1, visiting)) ||
               (element is ConstructorElement &&
-                  _constructorDepends(element, depth + 1, visiting)),
-        );
+                  _constructorDepends(element, depth + 1, visiting));
+        });
   }
 
   bool _constantDepends(
@@ -192,60 +222,107 @@ final class BuildDependence {
     }
   }
 
-  /// 프로젝트의 const 생성자가 초기자·기본값·필드 초기식에서 빌드 설정을 읽는지다.
+  /// 프로젝트의 const 생성자가 초기자·기본값·필드 초기식이나 그것이 부르는
+  /// 생성자에서 빌드 설정을 읽는지다.
   bool _constructorDepends(
     Element constructor,
     int depth,
     Set<Element> visiting,
   ) {
-    final declaration = _constructors[constructor];
+    final known = _constructorVerdicts[constructor];
+    if (known != null) return known;
     final library = constructor.library;
-    if (declaration == null || library == null || !visiting.add(constructor)) {
+    if (constructor is! ConstructorElement ||
+        library == null ||
+        !_collected.contains(library)) {
       return false;
     }
+    if (depth > _maxDepth) return true;
+    // 자기를 다시 부르는 const 생성자는 유효하지 않은 코드다. 끝까지 확인하지
+    // 못했으므로 모든 빌드에서 같다고 주장하지 않는다.
+    if (!visiting.add(constructor)) return true;
     try {
-      final type = constructor.enclosingElement;
-      return [
-            declaration.parameters,
-            ...declaration.initializers,
-          ].any((node) => _depends(node, library, depth, visiting)) ||
-          (type is InterfaceElement &&
-              type.fields.any((field) {
-                final initializer = field.constantInitializer;
-                return !field.isStatic &&
-                    initializer != null &&
-                    _depends(initializer, library, depth, visiting);
-              }));
+      return _constructorVerdicts[constructor] = _constructorReads(
+        constructor,
+        library,
+        depth,
+        visiting,
+      );
     } finally {
       visiting.remove(constructor);
     }
   }
 
-  /// [library]에서 [element]가 조건부 지시문을 거쳐야만 보이는지다.
-  bool _isConfigured(LibraryElement library, Element element) {
-    final top = _topLevelOf(element);
-    final owner = top?.library;
-    if (top == null || owner == null || owner == library) return false;
-    return _configured[(library, top)] ??= _configuredIn(library, top, owner);
+  bool _constructorReads(
+    ConstructorElement constructor,
+    LibraryElement library,
+    int depth,
+    Set<Element> visiting,
+  ) {
+    final nodes = _constructors[constructor];
+    // 선언했는데 찾지 못한 생성자는 무엇을 읽는지 모른다. 소스에 없는 생성자
+    // (`class Api = EnvApi with M;`, 생성자 없는 enum)는 상위 생성자와 필드
+    // 초기식만 실행한다.
+    if (nodes == null && constructor.isOriginDeclaration) return true;
+    // `const Inherited();`처럼 적지 않은 `super()`도 상위 생성자를 실행한다.
+    final parent = constructor.superConstructor?.baseElement;
+    if (parent != null && _constructorDepends(parent, depth + 1, visiting)) {
+      return true;
+    }
+    return (nodes ?? const []).any(
+          (node) => _depends(node, library, depth, visiting),
+        ) ||
+        constructor.enclosingElement.fields.any((field) {
+          final initializer = field.constantInitializer;
+          return !field.isStatic &&
+              initializer != null &&
+              _depends(initializer, library, depth, visiting);
+        });
   }
 
-  bool _configuredIn(
-    LibraryElement library,
-    Element top,
-    LibraryElement owner,
-  ) {
-    var configured = false;
-    for (final directive in _imports[library] ?? const <_Directive>[]) {
-      switch (_provision(directive, top, {})) {
-        case _Provision.fixed:
-          return false;
-        case _Provision.configured:
-          configured = true;
-        case _Provision.none:
-      }
+  /// [library]에서 [reference]가 조건부 지시문을 거쳐야만 보이는 선언인지다.
+  bool _isConfigured(LibraryElement library, _Reference reference) {
+    final top = _topLevelOf(reference.element);
+    final owner = top?.library;
+    if (top == null || owner == null || owner == library) return false;
+    if (reference.byName) {
+      return switch (_importedAs(library, top, reference.prefix)) {
+        _Provision.configured => true,
+        _Provision.fixed => false,
+        _Provision.none => _configuredTargets.contains(owner),
+      };
+    }
+    final provisions = _importedAnyhow[(library, top)] ??= {
+      for (final directive in _imports[library] ?? const <_Directive>[])
+        _provision(directive, top, {}),
+    };
+    if (provisions.contains(_Provision.configured)) {
+      if (!provisions.contains(_Provision.fixed)) return true;
+      // 두 import가 같은 선언을 낸다. 어느 쪽의 객체인지는 수신 사슬의 맨 앞에
+      // 적은 이름이 정하고, 그 이름이 없으면 모른다.
+      final root = reference.root;
+      final rootTop = root == null ? null : _topLevelOf(root.element);
+      return rootTop == null ||
+          _importedAs(library, rootTop, root!.prefix) != _Provision.fixed;
     }
     // 이름이 보이지 않는 타입의 멤버(`settings.base`)는 import로 가릴 수 없다.
-    return configured || _configuredTargets.contains(owner);
+    return !provisions.contains(_Provision.fixed) &&
+        _configuredTargets.contains(owner);
+  }
+
+  /// [library]에서 접두사 [prefix]로 적은 [top]이 어떻게 들어오는지다. 한 접두사로
+  /// 조건 없이도 들어오면 모든 빌드에서 같은 선언이다.
+  _Provision _importedAs(LibraryElement library, Element top, String? prefix) {
+    return _imported[(library, top, prefix)] ??= () {
+      var result = _Provision.none;
+      for (final directive in _imports[library] ?? const <_Directive>[]) {
+        if (directive.prefix != prefix) continue;
+        final provided = _provision(directive, top, {});
+        if (provided == _Provision.fixed) return provided;
+        if (provided == _Provision.configured) result = provided;
+      }
+      return result;
+    }();
   }
 
   _Provision _provision(
@@ -305,13 +382,23 @@ final class BuildDependence {
 
 /// 식이 가리키는 선언과 `-D` 정의 읽기를 모은다.
 final class _References extends RecursiveAstVisitor<void> {
-  final elements = <Element>{};
+  final references = <_Reference>{};
   var readsEnvironment = false;
 
-  void _add(Element? element) {
+  void _add(
+    Element? element, {
+    bool byName = false,
+    String? prefix,
+    ({Element element, String? prefix})? root,
+  }) {
     final base = element?.baseElement;
     if (base == null) return;
-    elements.add(base is GetterElement ? base.variable : base);
+    references.add((
+      element: base is GetterElement ? base.variable : base,
+      byName: byName,
+      prefix: prefix,
+      root: root,
+    ));
     final type = base is ConstructorElement ? base.enclosingElement : null;
     if (type != null &&
         type.library.uri.toString() == 'dart:core' &&
@@ -320,18 +407,79 @@ final class _References extends RecursiveAstVisitor<void> {
     }
   }
 
+  static bool _isTopLevel(Element? element) =>
+      element?.baseElement.enclosingElement is LibraryElement;
+
+  /// [node] 바로 앞에 붙은 수신자다.
+  static Expression? _targetOf(SimpleIdentifier node) => switch (node.parent) {
+    PrefixedIdentifier(:final prefix, :final identifier)
+        when identifier == node =>
+      prefix,
+    PropertyAccess(:final realTarget, :final propertyName)
+        when propertyName == node =>
+      realTarget,
+    MethodInvocation(:final realTarget, :final methodName)
+        when methodName == node =>
+      realTarget,
+    _ => null,
+  };
+
+  static String? _prefixOf(SimpleIdentifier node) {
+    final target = _targetOf(node);
+    return target is SimpleIdentifier && target.element is PrefixElement
+        ? target.name
+        : null;
+  }
+
+  /// [target]의 수신 사슬 맨 앞에서 최상위 이름을 적은 자리다.
+  static ({Element element, String? prefix})? _rootOf(Expression? target) {
+    var node = target?.unParenthesized;
+    while (node != null) {
+      final name = switch (node) {
+        SimpleIdentifier() => node,
+        PrefixedIdentifier(:final identifier) => identifier,
+        PropertyAccess(:final propertyName) => propertyName,
+        MethodInvocation(:final methodName) => methodName,
+        _ => null,
+      };
+      if (name == null) return null;
+      final element = name.element?.baseElement;
+      if (element != null && _isTopLevel(element)) {
+        return (
+          element: element is GetterElement ? element.variable : element,
+          prefix: _prefixOf(name),
+        );
+      }
+      node = _targetOf(name)?.unParenthesized;
+    }
+    return null;
+  }
+
   @override
-  void visitSimpleIdentifier(SimpleIdentifier node) => _add(node.element);
+  void visitSimpleIdentifier(SimpleIdentifier node) {
+    final element = node.element;
+    if (_isTopLevel(element)) {
+      _add(element, byName: true, prefix: _prefixOf(node));
+    } else {
+      _add(element, root: _rootOf(_targetOf(node)));
+    }
+  }
 
   @override
   void visitNamedType(NamedType node) {
-    _add(node.element);
+    _add(node.element, byName: true, prefix: node.importPrefix?.name.lexeme);
     super.visitNamedType(node);
   }
 
   @override
   void visitConstructorName(ConstructorName node) {
-    _add(node.element);
+    final type = node.type.element;
+    _add(
+      node.element,
+      root: type == null
+          ? null
+          : (element: type, prefix: node.type.importPrefix?.name.lexeme),
+    );
     super.visitConstructorName(node);
   }
 
@@ -362,11 +510,25 @@ final class _References extends RecursiveAstVisitor<void> {
 final class _ConstConstructors extends RecursiveAstVisitor<void> {
   _ConstConstructors(this.target);
 
-  final Map<Element, ConstructorDeclaration> target;
+  final Map<Element, List<AstNode>> target;
 
   @override
   void visitConstructorDeclaration(ConstructorDeclaration node) {
     final element = node.declaredFragment?.element;
-    if (element != null && node.constKeyword != null) target[element] = node;
+    if (element != null && node.constKeyword != null) {
+      target[element] = [
+        node.parameters,
+        ...node.initializers,
+        ?node.redirectedConstructor,
+      ];
+    }
+  }
+
+  @override
+  void visitPrimaryConstructorDeclaration(PrimaryConstructorDeclaration node) {
+    final element = node.declaredFragment?.element;
+    if (element != null && node.constKeyword != null) {
+      target[element] = [node.formalParameters, ...?node.body?.initializers];
+    }
   }
 }

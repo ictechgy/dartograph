@@ -11,23 +11,37 @@ import 'package:test/test.dart';
 /// `overrideOnlyDeclarations`의 증분 고정점이 정의대로의 반복 고정점(켤 수 있는
 /// 재정의 루트를 모두 켠 뒤 전체 도달성을 다시 계산)과 같은 결과를 내는지 무작위
 /// 그래프로 대조한다. 기준 구현은 공개 [ReachabilityAnalyzer.analyze]만 쓴다.
+/// 근거로 적은 루트는 그것 하나를 더 켰을 때 그 선언이 살아나는지로 따로 확인한다.
 void main() {
   test('incremental fixpoint matches the iterated definition', () {
     final random = Random(20261101);
     var nonEmpty = 0;
     for (var round = 0; round < 400; round++) {
       final (graph, roots) = _randomGraph(random);
-      final expected = _reference(graph, roots);
+      final (expected, active) = _reference(graph, roots);
       final actual = ReachabilityAnalyzer().overrideOnlyDeclarations(
         graph,
         roots: roots,
         limitations: const ['global: kept'],
       );
       expect(
-        jsonEncode([for (final finding in actual) finding.toJson()]),
-        jsonEncode([for (final finding in expected) finding.toJson()]),
+        jsonEncode([for (final finding in actual) _withoutRoot(finding)]),
+        jsonEncode([for (final finding in expected) _withoutRoot(finding)]),
         reason: 'round $round',
       );
+      for (final finding in actual) {
+        final [root] = finding.retentionRootsChecked;
+        expect(active, isNot(contains(root)), reason: 'round $round');
+        final revived = ReachabilityAnalyzer().analyze(
+          graph,
+          roots: {...active, root: roots[root]!},
+        );
+        expect(
+          revived.deadDeclarations.map((dead) => dead.id),
+          isNot(contains(finding.id)),
+          reason: 'round $round: $root',
+        );
+      }
       if (expected.isNotEmpty) nonEmpty++;
     }
     // 대조가 빈 결과끼리의 비교로만 끝나지 않았음을 확인한다.
@@ -81,7 +95,7 @@ void main() {
       limitations: const ['global: kept'],
     );
     expect(findings, isEmpty);
-    expect(_reference(snapshot, roots), isEmpty);
+    expect(_reference(snapshot, roots).$1, isEmpty);
   });
 
   test('a library root enables no override root through its own edges', () {
@@ -120,11 +134,14 @@ void main() {
       '$library::Widget',
       '$library::Widget.build',
     ]);
+    final (expected, _) = _reference(snapshot, roots);
     expect(
-      jsonEncode([for (final finding in findings) finding.toJson()]),
-      jsonEncode([
-        for (final finding in _reference(snapshot, roots)) finding.toJson(),
-      ]),
+      jsonEncode([for (final finding in findings) _withoutRoot(finding)]),
+      jsonEncode([for (final finding in expected) _withoutRoot(finding)]),
+    );
+    expect(
+      {for (final finding in findings) ...finding.retentionRootsChecked},
+      {'$library::Widget.build'},
     );
   });
 
@@ -181,8 +198,12 @@ void main() {
   });
 }
 
-/// 정의대로의 반복 고정점이다. 증분 구현 이전의 알고리즘을 그대로 옮겼다.
-List<DeadFinding> _reference(
+Map<String, Object?> _withoutRoot(DeadFinding finding) =>
+    finding.toJson()..remove('evidence');
+
+/// 정의대로의 반복 고정점과 거기서 켜진 루트다. 증분 구현 이전의 알고리즘을 그대로
+/// 옮겼다.
+(List<DeadFinding>, Map<String, RetentionReason>) _reference(
   GraphSnapshot graph,
   Map<String, RetentionReason> roots,
 ) {
@@ -245,14 +266,9 @@ List<DeadFinding> _reference(
   final deadWithOverrides = {
     for (final finding in withOverrides.deadDeclarations) finding.id,
   };
-  final unmetRoots = (pending.keys.where(nodeIds.contains).toList()..sort());
   final findings = <DeadFinding>[];
   for (final finding in conditional.deadDeclarations) {
     if (deadWithOverrides.contains(finding.id)) continue;
-    final explanation = withOverrides.explain(finding.id);
-    final reachingRoot = explanation.reachable && explanation.path.isNotEmpty
-        ? explanation.path.first
-        : null;
     findings.add(
       DeadFinding(
         id: finding.id,
@@ -262,15 +278,13 @@ List<DeadFinding> _reference(
         column: finding.column,
         reason:
             'retained only by override members of otherwise unreached types',
-        retentionRootsChecked: reachingRoot != null
-            ? [reachingRoot]
-            : unmetRoots,
+        retentionRootsChecked: const [],
         limitations: finding.limitations,
       ),
     );
   }
   findings.sort((a, b) => a.id.compareTo(b.id));
-  return findings;
+  return (findings, active);
 }
 
 /// 컨테이너·멤버·중첩 멤버·enum 상수·sealed 계층·구조/사용 간선이 섞인 그래프와

@@ -233,7 +233,7 @@ BridgeIndexResult indexBridges(
     final project = testSources.contains(file.path)
         ? everyBinding
         : productBinding;
-    final unsettled = project.unsettled(bindings);
+    final unsettled = project.unsettled(bindings, first.readNames);
     var visitor = first;
     if (unsettled != null) {
       final parsed = parseString(
@@ -418,6 +418,10 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
 
   /// 다른 선언이 바꿀 수 있어 값을 믿지 않는 필드다. 첫 스캔에서는 null이다.
   final _Unsettled? unsettled;
+
+  /// 채널·문자열 상수의 값을 얻은 이름이다. 다른 파일이 그 값을 바꿀 수 있는지는
+  /// 이 이름만 확인하면 된다.
+  final readNames = <String>{};
 
   /// opt-in된 보조 채널 추출이 켜져 있는지. 두 transport 문서는 동시에 만들지
   /// 않으므로(messages/events 동시 설정은 indexBridges가 거부) 하나의 플래그로
@@ -1877,7 +1881,10 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
     for (var index = _channelScopes.length - 1; index >= 0; index--) {
       if (index == 0 && _rootNameConflicts.contains(named)) return null;
       final value = _channelScopes[index][named];
-      if (value != null) return _trusted(named, index) ? value : null;
+      if (value != null) {
+        readNames.add(named);
+        return _trusted(named, index) ? value : null;
+      }
       if (_declaredNameScopes[index].contains(named)) return null;
     }
     return null;
@@ -1887,7 +1894,10 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
     for (var index = _auxChannelScopes.length - 1; index >= 0; index--) {
       if (index == 0 && _rootNameConflicts.contains(named)) return null;
       final value = _auxChannelScopes[index][named];
-      if (value != null) return _trusted(named, index) ? value : null;
+      if (value != null) {
+        readNames.add(named);
+        return _trusted(named, index) ? value : null;
+      }
       if (_declaredNameScopes[index].contains(named)) return null;
     }
     return null;
@@ -1901,7 +1911,10 @@ final class _BridgeVisitor extends RecursiveAstVisitor<void> {
         return null;
       }
       final value = _stringConstantScopes[index][named];
-      if (value != null) return value;
+      if (value != null) {
+        readNames.add(named);
+        return value;
+      }
       if (_declaredNameScopes[index].contains(named)) {
         if (index != 0) return null;
         break;
@@ -2276,9 +2289,6 @@ class _AssignedNames extends RecursiveAstVisitor<void> {
   /// 초기값 신뢰를 막는다. `this.x =`는 enclosing 귀속이라 여기에 넣지 않는다.
   final Set<String> fields = {};
 
-  /// `p.x =`의 이름이다 — `p`가 import prefix면 다른 라이브러리의 최상위 변수다.
-  final Set<String> prefixed = {};
-
   @override
   void visitAssignmentExpression(AssignmentExpression node) {
     final left = node.leftHandSide;
@@ -2293,20 +2303,8 @@ class _AssignedNames extends RecursiveAstVisitor<void> {
       }
     } else if (left is PrefixedIdentifier) {
       fields.add(left.identifier.name);
-      if (_mayBeImportPrefix(left)) prefixed.add(left.identifier.name);
     }
     super.visitAssignmentExpression(node);
-  }
-
-  /// part 파일의 prefix는 호스트가 선언하므로 모두 후보다.
-  static bool _mayBeImportPrefix(PrefixedIdentifier node) {
-    final directives = node.thisOrAncestorOfType<CompilationUnit>()!.directives;
-    return directives.any(
-      (directive) =>
-          directive is PartOfDirective ||
-          directive is ImportDirective &&
-              directive.prefix?.name == node.prefix.name,
-    );
   }
 
   @override

@@ -77,6 +77,67 @@ void inherited() => AuthClient().post(Uri.parse('https://h.example.test/kept'));
     );
   });
 
+  test('a wider static type does not hide the overriding client', () async {
+    final result = await scan('''
+import 'package:dio/dio.dart';
+import 'package:http/http.dart' as http;
+
+class Rewrite extends http.BaseClient {
+  @override
+  Future<http.Response> get(Uri url, {Map<String, String>? headers}) =>
+      super.get(Uri.parse('https://h.example.test/replaced'));
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      throw UnimplementedError();
+}
+
+class Logging extends http.BaseClient {
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      throw UnimplementedError();
+}
+
+abstract class AppDio implements Dio {
+  factory AppDio() => throw UnimplementedError();
+  @override
+  Future<Response<T>> get<T>(String path, {Object? data, Map<String, dynamic>? queryParameters, Options? options});
+}
+
+final http.Client top = Rewrite();
+final http.Client plain = http.Client();
+final http.Client logging = Logging();
+final Dio dio = AppDio();
+
+class Api {
+  final http.Client field = Rewrite();
+  void run() => field.get(Uri.parse('https://h.example.test/never/field'));
+}
+
+void topLevel() => top.get(Uri.parse('https://h.example.test/never/top'));
+void local() {
+  final http.Client client = Rewrite();
+  client.get(Uri.parse('https://h.example.test/never/local'));
+}
+void either(bool test) {
+  final http.Client client = test ? Rewrite() : http.Client();
+  client.get(Uri.parse('https://h.example.test/never/either'));
+}
+void dioCall() => dio.get('/never/dio');
+
+void inherited() => top.post(Uri.parse('https://h.example.test/kept/post'));
+void other() => plain.get(Uri.parse('https://h.example.test/kept/plain'));
+void sender() => logging.get(Uri.parse('https://h.example.test/kept/send'));
+''');
+    expect(
+      [for (final fact in result.facts) fact['channel']],
+      unorderedEquals([
+        '/replaced', '/kept/post', '/kept/plain', '/kept/send', //
+      ]),
+    );
+    expect(coverage(result), contains('5 call site(s)'));
+    expect(coverage(result), contains('(overridden client 5)'));
+  });
+
   test('look-alikes, comments and combinators are not counted', () async {
     final result = await scan('''
 import 'package:http/http.dart' as http;

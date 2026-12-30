@@ -365,9 +365,7 @@ final class RouteValueResolver {
   /// 감싸는 함수에서 다시 대입되지 않는 지역 변수만 돌려준다. 조건부 import가
   /// 고른 선언은 다른 빌드에서 다른 선언이라 초기식을 돌려주지 않는다.
   Expression? initializerOf(Expression usage, VariableElement element) {
-    final initializer =
-        declarations.initializerOf(element) ??
-        _localInitializer(usage, element);
+    final initializer = selectedInitializerOf(usage, element);
     if (initializer != null &&
         declarations.build.isConfiguredReference(usage)) {
       buildDependent.add(usage);
@@ -375,6 +373,13 @@ final class RouteValueResolver {
     }
     return initializer;
   }
+
+  /// 분석기가 고른 선언의 초기식이다. 조건부 import가 고른 선언도 그대로 돌려주고
+  /// 한계로 세지 않는다 — 값을 확정하는 데 쓰지 않는다.
+  Expression? selectedInitializerOf(
+    Expression usage,
+    VariableElement element,
+  ) => declarations.initializerOf(element) ?? _localInitializer(usage, element);
 
   /// 다시 대입되지 않는 지역 변수의 초기식이다.
   Expression? _localInitializer(Expression usage, VariableElement element) {

@@ -427,7 +427,9 @@ Limitations:
   (`@override final String message;`), are retained as roots, because calls dispatched through a supertype or a framework
   are not graph edges. A class kept alive only by such members, such as an
   unused widget that overrides `build()`, is not reported by `dead`;
-  `dead --report-override-only` lists these declarations at info severity.
+  `dead --report-override-only` lists these declarations at info severity. It
+  also lists a class that only its own `toJson()` keeps alive, which `dead`
+  retains because the SDK's JSON encoder calls it.
   A member that fulfils a supertype contract only through inheritance
   (`class Both extends BaseImpl implements Contract {}` taking `perform()` from
   `BaseImpl`) is retained the same way.

@@ -148,4 +148,119 @@ void main() {
     ]);
     expect(limited(control), isFalse);
   });
+
+  group('conditional roots', () {
+    Future<void> write(String path, String content) async {
+      final file = File('${root.path}/$path');
+      await file.parent.create(recursive: true);
+      await file.writeAsString(content);
+    }
+
+    Map<String, Object?> evidence(Map<String, Object?> report, String name) {
+      final finding = (report['findings']! as List).cast<Map>().singleWhere(
+        (finding) => finding['id'] == id(name),
+      );
+      return {
+        'reason': finding['reason'],
+        'roots': (finding['evidence'] as Map)['retentionRootsChecked'],
+      };
+    }
+
+    const unused = '''
+class Base {}
+class U extends Base { Object toJson() => 1; }
+void main() {}
+''';
+
+    test('the reported root is the toJson() that retains it', () async {
+      await write('bin/main.dart', unused);
+      final (_, report) = await run(['dead', '--report-override-only']);
+      expect(findings(report), {'Base', 'U', 'U.toJson'});
+      for (final name in ['Base', 'U', 'U.toJson']) {
+        expect(evidence(report, name), {
+          'reason': 'retained only by toJson() of otherwise unreached types',
+          'roots': [id('U.toJson')],
+        }, reason: name);
+      }
+    });
+
+    for (final configuration in [
+      "retained_names: ['U.toJson']",
+      "retained_files: ['bin/main.dart']",
+    ]) {
+      test(
+        'configured retention stays unconditional: $configuration',
+        () async {
+          await write('bin/main.dart', unused);
+          await write('dartograph.yaml', '$configuration\n');
+          final cache = Directory('${root.path}/.cache');
+          // 두 번째 실행은 캐시에서 읽는다.
+          for (final arguments in [
+            <String>[],
+            ['--incremental', cache.path],
+            ['--incremental', cache.path],
+          ]) {
+            final (code, report) = await run([
+              'dead',
+              '--report-override-only',
+              ...arguments,
+            ]);
+            expect(code, 0);
+            expect(findings(report), isEmpty, reason: '$arguments');
+            expect(
+              report['limitations'],
+              contains(startsWith('retention-config: ')),
+              reason: '$arguments',
+            );
+          }
+        },
+      );
+    }
+
+    test('--report-test-only lists models only tests build', () async {
+      await write('lib/models.dart', '''
+class OnlyT { Object toJson() => Used(); }
+class Used {}
+class OnlyP { int p() => 1; }
+class Live { Object toJson() => LivePart(); }
+class LivePart {}
+class Never { Object toJson() => 1; }
+''');
+      await write('bin/main.dart', '''
+import 'package:app/models.dart';
+void main() => print(Live());
+''');
+      await write('test/a_test.dart', '''
+import 'package:app/models.dart';
+void main() { print(OnlyT()); print(OnlyP().p()); }
+''');
+      final (_, report) = await run(['dead', '--report-test-only']);
+      expect(findings(report), {
+        'OnlyT', 'OnlyT.toJson', 'Used', 'OnlyP', 'OnlyP.p', //
+      });
+    });
+  });
+
+  test('the public reasons can be listed in a switch', () {
+    // 공개 enum이다. 값을 더하면 이 switch가 컴파일되지 않는다. 그때 CHANGELOG에
+    // 소스 호환성 변경으로 적고 새 값은 끝에 둔다(배포한 값의 index를 지킨다).
+    int position(RetentionReason reason) => switch (reason) {
+      RetentionReason.mainEntryPoint => 0,
+      RetentionReason.publicApi => 1,
+      RetentionReason.overrideContract => 2,
+      RetentionReason.visibleForTesting => 3,
+      RetentionReason.generatedCode => 4,
+      RetentionReason.vmEntryPoint => 5,
+      RetentionReason.pluginEntryPoint => 6,
+      RetentionReason.inlineIgnore => 7,
+      RetentionReason.externalBinding => 8,
+      RetentionReason.buildRunner => 9,
+      RetentionReason.configuredRetention => 10,
+      RetentionReason.conditionalConfiguration => 11,
+      RetentionReason.jsonProtocol => 12,
+    };
+    for (final reason in RetentionReason.values) {
+      expect(position(reason), reason.index, reason: reason.name);
+    }
+  });
 }

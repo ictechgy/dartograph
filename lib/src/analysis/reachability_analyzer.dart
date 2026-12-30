@@ -165,6 +165,7 @@ final class ReachabilityResult {
     required this.deadFiles,
     required Map<String, _PathStep> paths,
     required Map<String, _PathStep> structuralPaths,
+    required Map<String, String> structuralCauses,
     required Map<String, _PathStep> libraryPaths,
     required Map<String, String> libraryWitnesses,
     required Set<String> nodeIds,
@@ -174,6 +175,7 @@ final class ReachabilityResult {
     required this.limitations,
   }) : _paths = paths,
        _structuralPaths = structuralPaths,
+       _structuralCauses = structuralCauses,
        _libraryPaths = libraryPaths,
        _libraryWitnesses = libraryWitnesses,
        _nodeIds = nodeIds,
@@ -201,6 +203,10 @@ final class ReachabilityResult {
   /// 하나(witness)에서 끝난다. 루트에서 시작하는 [_paths]와 섞지 않아 기존 설명의
   /// 경로·근거가 바뀌지 않는다.
   final Map<String, _PathStep> _structuralPaths;
+
+  /// 루트 경로 없이 살아난 선언 → 그것을 처음 살린 선언이다. 먼저 살아난 선언만
+  /// 가리키므로 순환하지 않는다.
+  final Map<String, String> _structuralCauses;
   final Map<String, _PathStep> _libraryPaths;
   final Map<String, String> _libraryWitnesses;
   final Set<String> _nodeIds;
@@ -261,6 +267,33 @@ final class ReachabilityResult {
       }
     }
     return witnesses;
+  }
+
+  /// 선언 [id]를 살린 보존 루트다. 살아 있지 않으면 null이다.
+  ///
+  /// [explain]의 경로가 루트에서 시작하면 그 루트다. 경로는 구조적 보존 선언(컨테이너
+  /// 등)에서 시작할 수도 있고 그 시작점은 루트가 아니다. 그때는 그 선언을 살린
+  /// 것까지 거슬러 올라간다.
+  String? retentionRootOf(String id) {
+    final start = explain(id).path.firstOrNull;
+    if (_roots.containsKey(start)) return start;
+    var current = start ?? id;
+    for (
+      var cause = _structuralCauses[current];
+      cause != null;
+      cause = _structuralCauses[current]
+    ) {
+      current = cause;
+    }
+    if (!_paths.containsKey(current)) return null;
+    for (
+      var previous = _paths[current]!.previous;
+      previous != null;
+      previous = _paths[current]!.previous
+    ) {
+      current = previous;
+    }
+    return current;
   }
 
   /// [id]의 보존 경로 또는 모든 루트에서 미도달한 근거를 돌려준다.
@@ -581,6 +614,7 @@ final class ReachabilityAnalyzer {
       deadFiles: files,
       paths: paths,
       structuralPaths: structuralPaths,
+      structuralCauses: structural.causes,
       libraryPaths: libraryPaths,
       libraryWitnesses: libraryWitnesses,
       nodeIds: nodeIds,
@@ -600,11 +634,17 @@ final class ReachabilityAnalyzer {
   /// `@visibleForTesting` 프로덕션 선언은 테스트 디렉터리 밖이라 루트로 남아
   /// 보수적으로 제외된다. 테스트 디렉터리 자체의 선언도 답에서 제외한다.
   ///
+  /// JSON 인코더가 부르는 `toJson()` 루트(`jsonProtocol`)는 [overrideOnlyDeclarations]
+  /// 처럼 컨테이너가 다른 근거로 살아 있을 때만 켠다. 무조건 켜면 테스트만 만드는
+  /// 모델이 자기 `toJson()` 때문에 제품 코드에서 쓰는 것으로 보인다. 재정의 루트는
+  /// 무조건 켠 채로 둔다. [configuredRoots]는 [overrideOnlyDeclarations]와 같다.
+  ///
   /// [packageRoots]는 `--workspace`가 집계한 멤버 패키지의 스캔 루트 기준
   /// 경로다. 멤버의 `pkgs/a/test/…`를 테스트 디렉터리로 판정하는 데 쓴다.
   List<DeadFinding> testOnlyDeclarations(
     GraphSnapshot graph, {
     required Map<String, RetentionReason> roots,
+    Set<String> configuredRoots = const {},
     List<String> limitations = const [],
     Iterable<String> packageRoots = const [],
   }) {
@@ -632,10 +672,23 @@ final class ReachabilityAnalyzer {
             .map((entry) => entry.key)
             .toList()
           ..sort();
-    final withTests = analyze(graph, roots: roots, limitations: limitations);
+    final activatedWithTests = _activateConditionalRoots(
+      graph,
+      nodeIds,
+      roots,
+      const {RetentionReason.jsonProtocol},
+      configuredRoots,
+    );
+    final withTests = analyze(
+      graph,
+      roots: activatedWithTests.active,
+      limitations: limitations,
+    );
     final withoutTests = analyze(
       graph,
-      roots: nonTestRoots,
+      roots: _activateConditionalRoots(graph, nodeIds, nonTestRoots, const {
+        RetentionReason.jsonProtocol,
+      }, configuredRoots).active,
       limitations: limitations,
     );
     final deadWithTests = withTests.deadDeclarations
@@ -650,11 +703,12 @@ final class ReachabilityAnalyzer {
       // 이 선언을 살리는 실제 테스트 루트를 근거로 쓴다. 전체 테스트 루트를
       // 나열하면 대부분 이 선언에 도달하지 않아 근거가 희석되고 20개를 넘으면
       // 진짜 루트가 잘린다. test-only 선언은 모든 도달 경로가 테스트 루트에서
-      // 시작하므로(아니면 테스트 없이도 도달 가능) path.first가 곧 그 루트다.
-      final explanation = withTests.explain(finding.id);
-      final reachingRoot = explanation.reachable && explanation.path.isNotEmpty
-          ? explanation.path.first
-          : null;
+      // 시작한다(아니면 테스트 없이도 도달 가능하다). 조건부로 켜진 루트에서
+      // 시작했으면 그것을 켠 쪽으로 거슬러 올라간다.
+      final root = withTests.retentionRootOf(finding.id);
+      final reachingRoot = root == null
+          ? null
+          : activatedWithTests.originOf(root);
       findings.add(
         DeadFinding(
           id: finding.id,
@@ -692,32 +746,28 @@ final class ReachabilityAnalyzer {
   /// 외부 코드만 인스턴스를 만드는 타입은 그래프에 없으므로 여기 보고될 수 있다.
   /// 근거는 기본 분석에서 그 선언에 실제로 도달한 재정의 루트 하나다.
   /// 파일 발견은 만들지 않는다(`--report-test-only`와 같은 선언 단위 질문).
+  ///
+  /// [configuredRoots]는 `retained_names`·`retained_files`로도 보존한 루트다.
+  /// 사용자가 보존을 명시했으므로 보존 사유가 조건부여도 항상 켠다.
   List<DeadFinding> overrideOnlyDeclarations(
     GraphSnapshot graph, {
     required Map<String, RetentionReason> roots,
+    Set<String> configuredRoots = const {},
     List<String> limitations = const [],
   }) {
     final nodeIds = graph.nodes.map((node) => node.id).toSet();
-    final active = <String, RetentionReason>{};
-    // 조건부 루트 → 그 루트를 켜는 컨테이너 선언. 컨테이너가 그래프에 없는
-    // 재정의 루트(합성 입력)는 조건을 판정할 수 없으므로 보수적으로 켜 둔다.
-    final pending = SplayTreeMap<String, String>();
-    for (final entry in roots.entries) {
-      final container = _conditionalReasons.contains(entry.value)
-          ? nearestMemberContainer(entry.key, nodeIds)
-          : null;
-      if (container == null) {
-        active[entry.key] = entry.value;
-      } else {
-        pending[entry.key] = container;
-      }
-    }
+    final (:active, :pending, originOf: _) = _activateConditionalRoots(
+      graph,
+      nodeIds,
+      roots,
+      conditionalRetentionReasons,
+      configuredRoots,
+    );
     final withOverrides = analyze(
       graph,
       roots: roots,
       limitations: limitations,
     );
-    _enableReachedOverrideRoots(graph, nodeIds, roots, active, pending);
     final conditional = analyze(graph, roots: active, limitations: limitations);
     final deadWithOverrides = {
       for (final finding in withOverrides.deadDeclarations) finding.id,
@@ -728,11 +778,8 @@ final class ReachabilityAnalyzer {
       // 모든 루트에서도 죽었으면 일반 dead 발견이다.
       if (deadWithOverrides.contains(finding.id)) continue;
       // 이 선언을 살린 실제 재정의 루트를 근거로 쓴다. 조건부 분석에서 켜진
-      // 루트는 이 선언에 닿지 못하므로 path.first는 켜지지 않은 루트다.
-      final explanation = withOverrides.explain(finding.id);
-      final reachingRoot = explanation.reachable && explanation.path.isNotEmpty
-          ? explanation.path.first
-          : null;
+      // 루트는 이 선언을 살리지 못하므로 켜지지 않은 루트다.
+      final reachingRoot = withOverrides.retentionRootOf(finding.id);
       findings.add(
         DeadFinding(
           id: finding.id,
@@ -754,8 +801,58 @@ final class ReachabilityAnalyzer {
     return findings;
   }
 
+  /// [roots] 가운데 사유가 [conditional]인 것을 컨테이너가 살아 있을 때만 켠다.
+  ///
+  /// `active`가 켠 루트고 `pending`이 켜지지 않은 루트(와 그 컨테이너)다.
+  /// `originOf`는 조건부로 켜진 루트를 처음부터 켜 둔 루트까지 거슬러 올라간다.
+  ({
+    Map<String, RetentionReason> active,
+    Map<String, String> pending,
+    String? Function(String root) originOf,
+  })
+  _activateConditionalRoots(
+    GraphSnapshot graph,
+    Set<String> nodeIds,
+    Map<String, RetentionReason> roots,
+    Set<RetentionReason> conditional,
+    Set<String> configuredRoots,
+  ) {
+    final active = <String, RetentionReason>{};
+    // 조건부 루트 → 그 루트를 켜는 컨테이너 선언. 컨테이너가 그래프에 없는
+    // 재정의 루트(합성 입력)는 조건을 판정할 수 없으므로 보수적으로 켜 둔다.
+    final pending = SplayTreeMap<String, String>();
+    for (final entry in roots.entries) {
+      final container =
+          conditional.contains(entry.value) &&
+              !configuredRoots.contains(entry.key)
+          ? nearestMemberContainer(entry.key, nodeIds)
+          : null;
+      if (container == null) {
+        active[entry.key] = entry.value;
+      } else {
+        pending[entry.key] = container;
+      }
+    }
+    final unconditional = active.keys.toSet();
+    final causes = pending.isEmpty
+        ? const <String, String>{}
+        : _enableReachedOverrideRoots(graph, nodeIds, roots, active, pending);
+    return (
+      active: active,
+      pending: pending,
+      originOf: (root) {
+        String? current = root;
+        while (current != null && !unconditional.contains(current)) {
+          current = causes[current];
+        }
+        return current;
+      },
+    );
+  }
+
   /// [pending]의 조건부 재정의 루트 중 컨테이너가 살아 있게 되는 것을 [active]로
-  /// 옮긴다. 남는 것이 켜지지 않은 루트다.
+  /// 옮긴다. 남는 것이 켜지지 않은 루트다. 살아난 선언마다 그것을 처음 살린 선언을
+  /// 돌려준다(먼저 살아난 선언만 가리켜 순환하지 않는다).
   ///
   /// "켤 수 있는 루트를 모두 켜고 [analyze]를 다시 돌린다"를 변화가 없을 때까지
   /// 반복한 최소 고정점과 같은 결과를, 도달 집합과 큐를 유지한 한 번의 순회로
@@ -764,7 +861,7 @@ final class ReachabilityAnalyzer {
   /// 점 접두 컨테이너, 살아 있는 enum의 상수, 살아 있는 sealed 타입(과 그 sealed
   /// 서브타입)의 서브타입, 그리고 이 구조적 보존 정점에서 다시 사용 간선으로 닿은
   /// 정점. 정점이 살아나는 순간 그 정점이 켜는 루트를 큐에 넣는다.
-  void _enableReachedOverrideRoots(
+  Map<String, String> _enableReachedOverrideRoots(
     GraphSnapshot graph,
     Set<String> nodeIds,
     Map<String, RetentionReason> roots,
@@ -811,16 +908,26 @@ final class ReachabilityAnalyzer {
     final alive = <String>{};
     final containers = <String>{};
     final sealedSubtypes = <String>{};
-    void reach(String id) {
-      if (nodeIds.contains(id) && reached.add(id)) queue.add(id);
+    final causes = <String, String>{};
+    // 큐에 들어가거나 살아난 첫 순간의 원인만 남긴다.
+    void remember(String id, String? cause) {
+      if (cause == null || cause == id) return;
+      if (!alive.contains(id) && !reached.contains(id)) causes[id] = cause;
     }
 
-    void markAlive(String id) {
+    void reach(String id, String? cause) {
+      if (!nodeIds.contains(id)) return;
+      remember(id, cause);
+      if (reached.add(id)) queue.add(id);
+    }
+
+    void markAlive(String id, String? cause) {
+      remember(id, cause);
       if (!alive.add(id)) return;
       for (final root in rootsByContainer.remove(id) ?? const <String>[]) {
         pending.remove(root);
         active[root] = roots[root]!;
-        reach(root);
+        reach(root, id);
       }
     }
 
@@ -828,8 +935,8 @@ final class ReachabilityAnalyzer {
     // 선언도 [reach]로 자기 사용 간선을 따라간다([_StructuralRetention]과 같은 정의).
     void reviveConstants(String container) {
       for (final constant in enumConstants[container] ?? const <String>[]) {
-        markAlive(constant);
-        reach(constant);
+        markAlive(constant, container);
+        reach(constant, container);
       }
     }
 
@@ -839,33 +946,36 @@ final class ReachabilityAnalyzer {
         for (final subtype
             in subtypesByParent[parents[index]] ?? const <String>[]) {
           if (!sealedSubtypes.add(subtype)) continue;
-          markAlive(subtype);
-          reach(subtype);
+          markAlive(subtype, parents[index]);
+          reach(subtype, parents[index]);
           if (sealed.contains(subtype)) parents.add(subtype);
         }
       }
     }
 
-    active.keys.toList().forEach(reach);
+    for (final root in active.keys.toList()) {
+      reach(root, null);
+    }
     while (queue.isNotEmpty) {
       final id = queue.removeFirst();
-      markAlive(id);
+      markAlive(id, null);
       reviveConstants(id);
       if (sealed.contains(id)) reviveSealedSubtypes(id);
       visitMemberContainers(id, nodeIds, (container) {
         if (containers.add(container)) {
-          markAlive(container);
+          markAlive(container, id);
           reviveConstants(container);
-          reach(container);
+          reach(container, id);
         }
         return true;
       });
       // [analyze]와 같이 라이브러리 루트의 import·export는 선언 도달로 펼치지 않는다.
       if (_isLibraryRoot(id, roots)) continue;
       for (final edge in outgoing[id] ?? const <GraphEdge>[]) {
-        reach(edge.targetId);
+        reach(edge.targetId, id);
       }
     }
+    return causes;
   }
 
   /// Periphery `redundant public accessibility`와 같은 질문이다. 살아 있는
@@ -1074,12 +1184,6 @@ bool _isLibraryId(String id) =>
     !id.contains('::') &&
     (id.startsWith('package:') || id.startsWith('project:'));
 
-/// 담은 타입의 인스턴스가 있어야 실행되는 멤버의 보존 사유다.
-const _conditionalReasons = {
-  RetentionReason.overrideContract,
-  RetentionReason.jsonProtocol,
-};
-
 /// [id]가 보존 루트인 라이브러리(대표 라이브러리)인지 본다.
 ///
 /// 선언 도달 순회는 이 정점의 간선을 펼치지 않는다. 그 import·export는 파일
@@ -1157,6 +1261,9 @@ final class _StructuralRetention {
   /// 구조적 보존 선언에서 사용 간선으로 처음 닿은 한 걸음이다.
   final Map<String, _PathStep> paths = {};
 
+  /// 루트 경로 없이 살아난 선언 → 그것을 처음 살린 선언이다.
+  final Map<String, String> causes = {};
+
   final Set<String> _alive = {};
   final Queue<String> _queue = Queue();
 
@@ -1183,11 +1290,11 @@ final class _StructuralRetention {
       }
       final id = _queue.removeFirst();
       visitMemberContainers(id, _nodeIds, (container) {
-        if (containers.add(container)) _live(container);
+        if (containers.add(container)) _live(container, id);
         return true;
       });
       for (final constant in constantsByEnum[id] ?? const <String>[]) {
-        if (enumConstants.add(constant)) _live(constant);
+        if (enumConstants.add(constant)) _live(constant, id);
       }
       if (sealed.contains(id)) _retainSubtypes(id, subtypesByParent[id]);
       // 루트 도달 선언의 간선은 루트 BFS가 이미 따라갔다.
@@ -1195,8 +1302,10 @@ final class _StructuralRetention {
     }
   }
 
-  void _live(String id) {
-    if (_alive.add(id)) _queue.add(id);
+  void _live(String id, [String? cause]) {
+    if (!_alive.add(id)) return;
+    if (cause != null) causes[id] = cause;
+    _queue.add(id);
   }
 
   void _retainSubtypes(String parent, List<String>? subtypes) {
@@ -1205,7 +1314,7 @@ final class _StructuralRetention {
       if (current == null || parent.compareTo(current) < 0) {
         sealedSubtypeParents[subtype] = parent;
       }
-      _live(subtype);
+      _live(subtype, parent);
     }
   }
 
@@ -1216,7 +1325,7 @@ final class _StructuralRetention {
       final target = edge.targetId;
       if (_alive.contains(target)) continue;
       paths[target] = _PathStep(source, edge);
-      _live(target);
+      _live(target, source);
     }
   }
 

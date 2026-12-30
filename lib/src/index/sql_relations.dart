@@ -9,8 +9,8 @@
 ///
 /// 원본보다 넓게 읽는 자리가 있다 — `UPDATE OR <동작>`, `WITH` 절·트리거 본문의
 /// `UPDATE`, `CREATE VIRTUAL/TEMP TABLE`, 인용된 별칭, `INDEXED BY`, 괄호로 묶은
-/// 조인, escape가 아닌 `\'`다. 공통 벡터에는 아직 이 사례가 없다. 벡터가 생기면
-/// 그 기대값이 정본이다.
+/// 조인, 괄호 안의 `TABLE t` 질의, escape가 아닌 `\'`다. 공통 벡터에는 아직 이
+/// 사례가 없다. 벡터가 생기면 그 기대값이 정본이다.
 library;
 
 /// SQL 어휘 하나다 — 인용된 식별자는 키워드가 아니다.
@@ -218,6 +218,9 @@ final class _RelationScan {
 
   /// CTE 본문을 닫는 `)` 바로 다음 위치다.
   final _cteEnds = <int>{};
+
+  /// 하위 질의 자리에서 `SELECT * FROM t`를 줄여 쓴 `TABLE t`의 위치다.
+  final _tableQueries = <int>{};
   final out = <SqlRelation>[];
 
   /// 같은 키워드의 피연산자 목록 안에서만 중복을 막는 키다(`FROM a, a`).
@@ -475,6 +478,7 @@ final class _RelationScan {
   /// `table` 토큰은 직전 비인용 식별자가 DDL 동사일 때만 키워드다. 동사와
   /// `table` 사이의 `TEMP`·`VIRTUAL` 같은 종류어는 건너뛴다.
   bool _tableKeywordContext(int i) {
+    if (_tableQueries.contains(i)) return true;
     for (var k = i - 1; k >= 0; k--) {
       if (!_isNameToken(tokens[k])) continue;
       if (strict && tokens[k].text != tokens[k].text.toUpperCase()) {
@@ -496,6 +500,36 @@ final class _RelationScan {
       }.contains(tokens[k].text.toLowerCase());
     }
     return false;
+  }
+
+  /// `FROM (`·`JOIN (` 바로 뒤의 [head]가 `TABLE t` 질의를 여는지 본다. 그 질의에
+  /// `UNION TABLE u`로 이어진 것까지 [_tableQueries]에 적는다.
+  ///
+  /// `TABLE` 뒤에 관계 이름이나 플레이스홀더가 와야 한다. `(table JOIN b)`의
+  /// `table`은 이름이다.
+  bool _recordTableQuery(int head, int end) {
+    if (!_opensTableQuery(head)) return false;
+    _tableQueries.add(head);
+    for (var k = head + 1; k < end; k++) {
+      if (_isSymbol(k, '(')) {
+        k = (_skipParens(k) ?? end) - 1;
+      } else if (_setOperators.any((word) => _isWordAt(k, word))) {
+        final quantified =
+            _isWordAt(k + 1, 'all') || _isWordAt(k + 1, 'distinct');
+        final next = quantified ? k + 2 : k + 1;
+        if (_opensTableQuery(next)) _tableQueries.add(next);
+      }
+    }
+    return true;
+  }
+
+  bool _opensTableQuery(int index) {
+    if (!_isWordAt(index, 'table')) return false;
+    final name = _isWordAt(index + 1, 'only') ? index + 2 : index + 1;
+    return name < tokens.length &&
+        (_readQualifiedName(tokens, name) != null ||
+            (!tokens[name].quoted &&
+                _placeholderSymbols.contains(tokens[name].text)));
   }
 
   /// 한 토큰이 관계 키워드면 뒤의 피연산자 목록을 읽는다.
@@ -602,7 +636,9 @@ final class _RelationScan {
           unresolved++; // 닫히지 않은 괄호.
           break;
         }
-        if (joins && !_subqueryHeads.any((head) => _isWordAt(j + 1, head))) {
+        if (joins &&
+            !_subqueryHeads.any((head) => _isWordAt(j + 1, head)) &&
+            !_recordTableQuery(j + 1, next)) {
           groups.add(next);
           j++;
           continue;
@@ -842,6 +878,9 @@ List<int?> _matchParens(List<SqlToken> tokens) {
 /// 괄호 그룹의 첫 토큰이면 그 그룹을 하위 질의로 만드는 단어다(R1) — 그 안의
 /// FROM은 함수 인자가 아니라 관계 자리다.
 const _subqueryHeads = {'select', 'with', 'values'};
+
+/// 두 질의를 잇는 집합 연산자다.
+const _setOperators = {'union', 'intersect', 'except'};
 
 /// CTE 이름과 한정자 없는 피연산자의 비교 키다(R2).
 ///

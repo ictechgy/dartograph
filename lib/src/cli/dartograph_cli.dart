@@ -3178,6 +3178,7 @@ Future<int> _runDead(
       findings = analyzer.testOnlyDeclarations(
         snapshot,
         roots: roots,
+        configuredRoots: indexed.configuredRoots,
         limitations: limitations,
         packageRoots: [
           for (final package in indexed.workspacePackages) package.path,
@@ -3193,6 +3194,7 @@ Future<int> _runDead(
       findings = analyzer.overrideOnlyDeclarations(
         snapshot,
         roots: roots,
+        configuredRoots: indexed.configuredRoots,
         limitations: limitations,
       );
     } else {
@@ -4529,10 +4531,12 @@ the build and does not combine with --explain or --baseline. dead
 --report-redundant-public likewise answers at info severity (public
 declarations whose observed references all come from their own library) with
 the same combination rules. dead --report-override-only also answers at info
-severity with those rules: override members stay retention roots in dead, and
-this report lists declarations kept alive only by override members whose
-enclosing type is not otherwise reached (no instance, subtype, or other
-reference), such as unused widgets that override build(). A type that only
+severity with those rules: override members and toJson() methods that
+jsonEncode can call stay retention roots in dead, and this report lists
+declarations kept alive only by such members whose enclosing type is not
+otherwise reached (no instance, subtype, or other reference), such as unused
+widgets that override build() or unused models with a toJson(). Members that
+retained_names or retained_files keep are not listed. A type that only
 reflection or external code instantiates can appear in it. dead --closed-app
 stops retaining the public API surface: only actual entry points (main
 functions, tests, annotations, and configured entry_points) keep code alive.

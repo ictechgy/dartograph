@@ -1068,6 +1068,10 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
   }
 
   void _libraryCall(MethodInvocation node, Element? element) {
+    if (_reachesOverride(node, element)) {
+      _count('overridden client');
+      return;
+    }
     final verb = httpTopLevelVerb(element) ?? httpClientMethodVerb(element);
     if (verb != null) {
       _httpCall(node, verb, _positional(node.argumentList, 0));
@@ -1083,6 +1087,57 @@ final class _CallVisitor extends RecursiveAstVisitor<void> {
     } else if (isOverriddenClientRequest(element)) {
       _count('overridden client');
     }
+  }
+
+  /// 정적 타입으로는 라이브러리의 요청 메서드지만 수신자의 생성식으로 보면 그것을
+  /// 재정의한 구현이 도는 호출인지다(`final http.Client c = Rewrite(); c.get(…)`).
+  bool _reachesOverride(MethodInvocation node, Element? element) {
+    final target = node.realTarget;
+    return target != null &&
+        element is MethodElement &&
+        (httpClientMethodVerb(element) != null ||
+            dioMethodName(element) != null) &&
+        _mayOverride(target, element, {});
+  }
+
+  /// [receiver]가 [method]를 재정의한 타입의 객체일 수 있다고 소스가 보여 주는지다.
+  /// 생성식을 찾지 못한 수신자(매개변수 등)는 선언한 타입을 따른다.
+  bool _mayOverride(
+    Expression receiver,
+    MethodElement method,
+    Set<Element> visited,
+  ) {
+    final node = receiver.unParenthesized;
+    // `super.get`은 이 타입의 재정의가 아니라 상위 구현을 부른다.
+    if (node is SuperExpression) return false;
+    final name = method.name;
+    final type = node.staticType;
+    if (name != null && type is InterfaceType) {
+      final selected =
+          type.lookUpMethod(name, method.library, concrete: true) ??
+          type.lookUpMethod(name, method.library);
+      if (isOverriddenClientRequest(selected?.baseElement)) return true;
+    }
+    final sources = switch (node) {
+      CascadeExpression(:final target) => [target],
+      AsExpression(:final expression) => [expression],
+      PostfixExpression(:final operand) => [operand],
+      ConditionalExpression(:final thenExpression, :final elseExpression) => [
+        thenExpression,
+        elseExpression,
+      ],
+      BinaryExpression(:final leftOperand, :final rightOperand)
+          when node.operator.lexeme == '??' =>
+        [leftOperand, rightOperand],
+      _ => const <Expression>[],
+    };
+    if (sources.isNotEmpty) {
+      return sources.any((source) => _mayOverride(source, method, visited));
+    }
+    final variable = referencedVariable(node);
+    if (variable == null || !visited.add(variable)) return false;
+    final initializer = scan.resolver.selectedInitializerOf(node, variable);
+    return initializer != null && _mayOverride(initializer, method, visited);
   }
 
   /// 호출하지 않고 요청 함수를 값으로 넘기면(`final f = http.get;`,
