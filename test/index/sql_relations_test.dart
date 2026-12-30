@@ -49,6 +49,31 @@ void main() {
     expect(relations('SELECT * FROM `a.b`'), ['a%2Eb']);
   });
 
+  test('괄호 안 TABLE 질의는 뒤의 이름을 읽는다', () {
+    for (final (sql, expected) in [
+      ('SELECT * FROM (TABLE archived) q', {'archived'}),
+      ('SELECT * FROM (table s.archived) q', {'s.archived'}),
+      ('SELECT * FROM (TABLE ONLY archived) q', {'archived'}),
+      ('SELECT * FROM a JOIN (TABLE b) q ON true', {'a', 'b'}),
+      ('SELECT * FROM (TABLE a UNION ALL TABLE b) q', {'a', 'b'}),
+      ('SELECT * FROM (TABLE a UNION SELECT * FROM b) q', {'a', 'b'}),
+      // `table`이 이름인 자리다.
+      ('SELECT * FROM ("TABLE") q', {'TABLE'}),
+      ('SELECT * FROM (table JOIN b ON true)', {'table', 'b'}),
+    ]) {
+      final result = sqlRelations(sql, strict: false);
+      expect(
+        result.relations.map((r) => r.name).toSet(),
+        expected,
+        reason: sql,
+      );
+      expect(result.unresolved, 0, reason: sql);
+    }
+    final hole = sqlRelations('SELECT * FROM (TABLE ?) q');
+    expect(hole.relations, isEmpty);
+    expect(hole.unresolved, 1);
+  });
+
   test('쉼표 목록과 별칭을 읽는다', () {
     expect(relations('SELECT * FROM a, b'), ['a', 'b']);
     expect(relations('SELECT * FROM a x, b y'), ['a', 'b']);

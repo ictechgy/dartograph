@@ -234,6 +234,114 @@ Future<void> plain() => http.get(Uri.parse('$base/users'));
     expect(result.limitations, counts(5));
   });
 
+  test('two prefixes of one target are judged separately', () async {
+    const io = '''
+const url = 'https://io.example.test/ios';
+class Config { static const url = 'https://io.example.test/ios'; }
+''';
+    final result = await scan({
+      'lib/io.dart': io,
+      'lib/web.dart': io.replaceAll(
+        'io.example.test/ios',
+        'web.example.test/web',
+      ),
+      'lib/a.dart': '''
+import 'io.dart' if (dart.library.js_interop) 'web.dart' as cfg;
+import 'io.dart' as fixed;
+import 'package:http/http.dart' as http;
+Future<void> chosen() => http.get(Uri.parse('\${cfg.url}/users'));
+Future<void> chosenMember() => http.get(Uri.parse('\${cfg.Config.url}/users'));
+Future<void> plain() => http.get(Uri.parse('\${fixed.url}/users'));
+Future<void> plainMember() => http.get(Uri.parse('\${fixed.Config.url}/users'));
+''',
+    });
+    expectBase(result, 'chosen', '/users');
+    expectBase(result, 'chosenMember', '/users');
+    for (final symbol in ['plain', 'plainMember']) {
+      final fact = factIn(result, symbol);
+      expect(fact['channel'], '/ios/users', reason: symbol);
+      expect(fact['authority'], 'io.example.test', reason: symbol);
+    }
+    expect(result.limitations, counts(2));
+  });
+
+  test('constructors called without being written are followed', () async {
+    const environment = '''
+const String.fromEnvironment('BASE', defaultValue: 'https://dev.example.test/api')''';
+    String source(String declarations) =>
+        '''
+import 'package:retrofit/retrofit.dart';
+class EnvApi extends RestApi {
+  const EnvApi() : super(baseUrl: $environment);
+}
+class FixedApi extends RestApi {
+  const FixedApi() : super(baseUrl: 'https://fixed.example.test/v1');
+}
+mixin Tag {}
+$declarations
+@Api()
+abstract class Client { @GET('/me') Future<void> load(); }
+''';
+    for (final (declaration, dependent) in [
+      ('class Api extends EnvApi { const Api(); }', true),
+      ('class Api extends EnvApi { const Api() : super(); }', true),
+      ('class Api = EnvApi with Tag;', true),
+      (
+        'class Mid extends EnvApi { const Mid(); }\n'
+            'class Api extends Mid { const Api(); }',
+        true,
+      ),
+      (
+        'class Real extends EnvApi implements Api { const Real(); }\n'
+            'abstract class Api implements RestApi { const factory Api() = Real; }',
+        true,
+      ),
+      ('class Api extends FixedApi { const Api(); }', false),
+      ('class Api = FixedApi with Tag;', false),
+    ]) {
+      final result = await scan({'lib/a.dart': source(declaration)});
+      final fact = factIn(result, 'Client.load');
+      if (dependent) {
+        expectBase(result, 'Client.load', '/me');
+        expect(result.limitations, counts(1), reason: declaration);
+      } else {
+        expect(fact['channel'], '/v1/me', reason: declaration);
+        expect(fact['authority'], 'fixed.example.test', reason: declaration);
+        expect(result.limitations, clean, reason: declaration);
+      }
+    }
+  });
+
+  test('a shared constructor graph is judged once per constructor', () async {
+    // 단계마다 두 생성자가 앞 단계의 두 생성자를 쓴다. 경로 수는 2^30이다.
+    final source = StringBuffer('''
+import 'package:http/http.dart' as http;
+class A0 { const A0(); }
+class B0 { const B0(); }
+''');
+    const depth = 30;
+    for (var step = 1; step <= depth; step++) {
+      for (final name in ['A', 'B']) {
+        source.writeln(
+          'class $name$step { const $name$step('
+          '[Object a = const A${step - 1}(), Object b = const B${step - 1}()]); }',
+        );
+      }
+    }
+    source.write('''
+class Config {
+  const Config(this.url, [Object a = const A$depth()]);
+  final String url;
+}
+const url = Config('x') == Config('y') ? '/never' : '/users';
+Future<void> run() => http.get(Uri.parse('https://h.example.test\$url'));
+''');
+    final watch = Stopwatch()..start();
+    final result = await scan({'lib/a.dart': source.toString()});
+    expect(factIn(result, 'run')['channel'], '/users');
+    expect(watch.elapsed, lessThan(const Duration(seconds: 20)));
+  });
+
   test('build-independent projects report no environment limitation', () async {
     final result = await scan({
       'lib/a.dart': r'''

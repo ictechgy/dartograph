@@ -218,5 +218,158 @@ void main() {
       expect(calls(result), ['go@m', 'top@t', 'own@o', 'fin@f']);
       expect(result.limitations, noneUnresolved);
     });
+
+    test('a prefixed write reaches past a same-named declaration', () async {
+      for (final (declaration, value) in [
+        ("const top = MethodChannel('b');", 'top'),
+        ("const other = MethodChannel('b');", 'other'),
+      ]) {
+        final result = await scan({
+          'lib/a.dart': mutable,
+          'lib/w.dart':
+              "${services}import 'a.dart' as a;\n$declaration\n"
+              'void w() { a.top = $value; }',
+        });
+        expect(calls(result), ['go@m'], reason: declaration);
+        expect(result.limitations, unresolved(1), reason: declaration);
+      }
+      final elsewhere = await scan({
+        'lib/a.dart': mutable,
+        'lib/c.dart': 'var top = 0;',
+        'lib/w.dart': "import 'c.dart' as c;\nvoid w() { c.top = 1; }",
+      });
+      expect(calls(elsewhere), ['go@m', 'top@t']);
+      expect(elsewhere.limitations, noneUnresolved);
+    });
+
+    test('a bare write counts only where it can name the channel', () async {
+      for (final (writer, reaches) in [
+        ('int f() { var top = 1; top = 2; return top; }', false),
+        ('void f() { top = other; }', false),
+        (
+          "import 'a.dart';\nint f() { var top = 1; top = 2; return top; }",
+          false,
+        ),
+        ("import 'a.dart';\nvoid f(Object? top) { top = 1; }", false),
+        (
+          "import 'a.dart';\nvoid f((int, int) p) { var (top, _) = p; top = 1; }",
+          false,
+        ),
+        ("import 'a.dart' show Mut;\nvoid f() { top = other; }", false),
+        ("import 'a.dart';\nvoid f() { top = other; }", true),
+        (
+          "import 'a.dart';\nvoid f() { { var top = 1; top = 2; } top = other; }",
+          true,
+        ),
+        ("import 'a.dart';\nvoid f() { (top, _) = (other, 1); }", true),
+        ("import 'barrel.dart';\nvoid f() { top = other; }", true),
+      ]) {
+        final result = await scan({
+          'lib/a.dart': mutable,
+          'lib/barrel.dart': "export 'a.dart';",
+          'lib/w.dart': writer,
+        });
+        expect(calls(result), ['go@m', if (!reaches) 'top@t'], reason: writer);
+        expect(
+          result.limitations,
+          reaches ? unresolved(1) : noneUnresolved,
+          reason: writer,
+        );
+      }
+    });
+  });
+
+  group('files named by a URI', () {
+    test('a file named in another script keeps its message sends', () async {
+      for (final name in ['channel.dart', '채널.dart', 'my channel.dart']) {
+        final result = await scan({
+          'lib/$name':
+              "${services}const c = BasicMessageChannel<Object?>('q', "
+              'StandardMessageCodec());',
+          'lib/use.dart': "import '$name';\nvoid f() => c.send('a');",
+        }, messages: true);
+        expect(
+          result.limitations,
+          contains(startsWith('unresolved-basic-message-sends: 1 ')),
+          reason: name,
+        );
+      }
+    });
+
+    test('a send through a conditional import is counted once', () async {
+      const channel =
+          "${services}const c = BasicMessageChannel<Object?>('q', "
+          'StandardMessageCodec());';
+      for (final directive in [
+        "import 'ch.dart';",
+        "import 'ch.dart' if (dart.library.js_interop) 'other.dart';",
+        "import 'none.dart' if (dart.library.js_interop) 'other.dart';",
+      ]) {
+        final result = await scan({
+          'lib/ch.dart': channel,
+          'lib/other.dart': channel,
+          'lib/none.dart': 'const c = 1;',
+          'lib/use.dart': "$directive\nvoid f() => c.send('a');",
+        }, messages: true);
+        expect(
+          result.limitations,
+          contains(startsWith('unresolved-basic-message-sends: 1 ')),
+          reason: directive,
+        );
+      }
+      final unrelated = await scan({
+        'lib/ch.dart': channel,
+        'lib/none.dart': 'const c = 1;',
+        'lib/use.dart':
+            "import 'none.dart' if (dart.library.io) 'none.dart';\n"
+            "void f() => c.send('a');",
+      }, messages: true);
+      expect(unrelated.limitations, noneUnresolved);
+    });
+  });
+
+  group('type hierarchies are read in near-linear time', () {
+    // 필드마다 모든 자손의 조상을 다시 훑던 때는 사슬 400단에 5초가 걸렸다.
+    Future<BridgeIndexResult> timed(Map<String, String> files) async {
+      final watch = Stopwatch()..start();
+      final result = await scan(files);
+      expect(watch.elapsed, lessThan(const Duration(seconds: 10)));
+      return result;
+    }
+
+    test('deep chain of channel fields', () async {
+      const depth = 1500;
+      final source = StringBuffer(services);
+      for (var index = 0; index < depth; index++) {
+        source.writeln(
+          'class T$index ${index == 0 ? '' : 'extends T${index - 1} '}{ '
+          "final ch$index = const MethodChannel('c$index'); "
+          "void run$index() => ch$index.invokeMethod('go'); }",
+        );
+      }
+      source.writeln(
+        'class Last extends T${depth - 1} { @override final ch0 = other; }',
+      );
+      final result = await timed({'lib/a.dart': source.toString()});
+      expect(calls(result), [
+        for (var index = 1; index < depth; index++) 'go@c$index',
+      ]);
+      expect(result.limitations, unresolved(1));
+    });
+
+    test('many same-named types with an outside supertype', () async {
+      const count = 800;
+      final result = await timed({
+        for (var index = 0; index < count; index++)
+          'lib/p$index.dart':
+              "${services}import 'package:ext/ext.dart' as ext;\n"
+              "class Page extends ext.Page { final ch = const MethodChannel('c$index'); "
+              "void run() => ch.invokeMethod('go'); }",
+      });
+      expect(
+        result.facts.where((fact) => fact['kind'] == 'channel-create'),
+        hasLength(count),
+      );
+    });
   });
 }

@@ -985,6 +985,56 @@ class Child extends A {
       });
     }
 
+    for (final (uri, path) in const [
+      ('piece.dart', 'piece.dart'),
+      ('모델.dart', '모델.dart'),
+      ('child part.dart', 'child part.dart'),
+      ('child%20part.dart', 'child part.dart'),
+    ]) {
+      test('part의 private 재정의는 파일 이름과 무관하게 본다: $uri', () async {
+        await write('pubspec.yaml', 'name: app\n');
+        await write('lib/host.dart', """
+import 'package:sqflite/sqflite.dart';
+
+part '$uri';
+
+class A {
+  final _table = 'people';
+  Future<void> run(Database db) => db.query(_table);
+}
+""");
+        await write('lib/$path', r"""
+part of 'host.dart';
+
+class Child extends A {
+  @override
+  final _table = 'invoices';
+}
+""");
+        expect(await channels(), {'A.run': '~_table'});
+      });
+    }
+
+    test('다른 라이브러리의 같은 이름 private 멤버는 재정의가 아니다', () async {
+      await write('pubspec.yaml', 'name: app\n');
+      await write('lib/host.dart', r"""
+import 'package:sqflite/sqflite.dart';
+
+class A {
+  final _table = 'people';
+  Future<void> run(Database db) => db.query(_table);
+}
+""");
+      await write('lib/모델.dart', r"""
+import 'host.dart';
+
+class Child extends A {
+  final _table = 'invoices';
+}
+""");
+      expect(await channels(), {'A.run': 'people'});
+    });
+
     test('프로젝트 밖의 같은 이름 타입을 이은 선언은 자기 필드를 그대로 읽는다', () async {
       await write('pubspec.yaml', 'name: app\n');
       await write('lib/a.dart', r"""

@@ -71,6 +71,7 @@ final class AnalyzerGraphResult {
     required this.limitations,
     this.limitationDetails = const [],
     this.retentionRoots = const {},
+    this.configuredRoots = const {},
     this.packageName,
     this.declaredDependencies = const [],
     this.declaredDevDependencies = const [],
@@ -97,6 +98,14 @@ final class AnalyzerGraphResult {
 
   /// analyzer와 manifest에서 확인한 명시적 보존 루트다.
   final Map<String, RetentionReason> retentionRoots;
+
+  /// [retentionRoots] 가운데 `dartograph.yaml`의 `retained_names`·`retained_files`가
+  /// 보존하는 것이다.
+  ///
+  /// 재정의·`toJson()`처럼 조건부로 켜는 사유가 먼저 있던 루트도 든다. 그 사유는
+  /// 다른 한계(`json-protocol-callers:`)의 근거라 덮지 않고, 설정이 보존을
+  /// 명시했다는 사실을 여기에 따로 남긴다.
+  final Set<String> configuredRoots;
 
   /// pubspec의 패키지 이름이다. pubspec 부재·파싱 불가면 null이다.
   final String? packageName;
@@ -187,6 +196,7 @@ final class AnalyzerGraphResult {
     limitations: limitations,
     limitationDetails: limitationDetails ?? this.limitationDetails,
     retentionRoots: retentionRoots,
+    configuredRoots: configuredRoots,
     packageName: packageName,
     declaredDependencies: declaredDependencies,
     declaredDevDependencies: declaredDevDependencies,
@@ -2334,9 +2344,9 @@ AnalyzerGraphResult _assembleResult({
     retentionRoots,
     scope,
   );
-  if (configuredRoots > 0) {
+  if (configuredRoots.isNotEmpty) {
     limitationDetails.add(
-      'retention-config: $configuredRoots declaration(s) retained by '
+      'retention-config: ${configuredRoots.length} declaration(s) retained by '
       'dartograph.yaml retained_names/retained_files',
     );
   }
@@ -2502,6 +2512,7 @@ AnalyzerGraphResult _assembleResult({
     limitations: limitations.toList()..sort((a, b) => a.index - b.index),
     limitationDetails: limitationDetails,
     retentionRoots: Map.unmodifiable(retentionRoots),
+    configuredRoots: Set.unmodifiable(configuredRoots),
     packageName: manifest.name,
     declaredDependencies: manifest.dependencies,
     declaredDevDependencies: manifest.devDependencies,
@@ -3703,8 +3714,10 @@ const _cacheSchemaVersion = 9;
 // 바꾼 뒤에도 낡은 결과를 재사용했고, v47 유닛 사실은 `zz/base.dart`로 import한
 // 유닛을 바뀐 `a/base.dart`와 잇지 못한다.
 // `toJson()` 구현이 `jsonProtocol` 보존 루트가 된다(v49). v48 결과에는 그 루트가 없다.
+// 설정이 보존하는 루트(configuredRoots) 필드 추가로 v50이다. v49 결과에는 그 목록이
+// 없어 `--report-override-only`가 설정으로 보존한 멤버를 다시 보고한다.
 const _cacheIdentity =
-    'dartograph-analysis-$toolVersion-cache-v49-json-protocol';
+    'dartograph-analysis-$toolVersion-cache-v50-configured-roots';
 
 /// 캐시 키를 계산하지 않는 경로에서 analyzer보다 먼저 분석 입력을 열거한다.
 ///
@@ -4479,6 +4492,7 @@ String _encodeCachedAnalysis(AnalyzerGraphResult result) {
     'retentionRoots': {
       for (final id in rootIds) id: result.retentionRoots[id]!.name,
     },
+    'configuredRoots': result.configuredRoots.toList()..sort(),
     'workspacePackages': [
       for (final package in result.workspacePackages)
         {
@@ -4521,6 +4535,10 @@ AnalyzerGraphResult? _decodeCachedAnalysis(
       retentionRoots: {
         for (final entry in encodedRoots.entries)
           entry.key: RetentionReason.values.byName(entry.value! as String),
+      },
+      configuredRoots: {
+        for (final id in document['configuredRoots']! as List<Object?>)
+          id! as String,
       },
       packageName: document['packageName'] as String?,
       declaredDependencies: [
@@ -5983,13 +6001,16 @@ String _sourceGlobPath(String source) {
 /// glob은 파일마다가 아니라 한 번만 컴파일한다. 이름 glob은 선언 ID의
 /// `::` 뒤 부분(`Class.member` 포함)과 파일 glob은 스킴을 뗀 소스 경로에
 /// 맞춘다. 라이브러리 노드는 선언이 아니므로 이름 매칭에서 빠진다.
-int _addConfiguredRetentionRoots(
+///
+/// 설정으로 보존한 루트를 돌려준다. 이미 무조건 보존하는 근거가 있던 루트는 설정이
+/// 바꾼 것이 없어 넣지 않는다.
+Set<String> _addConfiguredRetentionRoots(
   CodeGraph graph,
   Map<String, RetentionReason> roots,
   _ScopeConfig scope,
 ) {
   if (scope.retainedNameGlobs.isEmpty && scope.retainedFileGlobs.isEmpty) {
-    return 0;
+    return const {};
   }
   final nameMatchers = <PathGlobMatcher>[
     for (final pattern in scope.retainedNameGlobs) PathGlob.compile(pattern)!,
@@ -5997,7 +6018,7 @@ int _addConfiguredRetentionRoots(
   final fileMatchers = <PathGlobMatcher>[
     for (final pattern in scope.retainedFileGlobs) PathGlob.compile(pattern)!,
   ];
-  var added = 0;
+  final configured = <String>{};
   // 한 파일의 선언은 sourceUri가 같다. 파일 glob 판정은 파일마다 한 번만
   // 한다(정점마다 하면 정점 수 × glob 수 매칭이다).
   final retainedFiles = <String?, bool>{};
@@ -6018,13 +6039,19 @@ int _addConfiguredRetentionRoots(
       final name = id.substring(separator + 2);
       retain = nameMatchers.any((matcher) => matcher.hasMatch(name));
     }
+    if (!retain) continue;
     // 기존 보존 루트를 덮지 않는다 — 더 강한 근거(진입점·annotation)가 우선이다.
-    if (retain && !roots.containsKey(id)) {
-      roots[id] = RetentionReason.configuredRetention;
-      added++;
+    // 조건부 사유도 그대로 두지만, 그 루트를 항상 켜도록 설정이 보존했다고 남긴다.
+    final reason = roots.putIfAbsent(
+      id,
+      () => RetentionReason.configuredRetention,
+    );
+    if (reason == RetentionReason.configuredRetention ||
+        conditionalRetentionReasons.contains(reason)) {
+      configured.add(id);
     }
   }
-  return added;
+  return configured;
 }
 
 RetentionReason? _retentionReason(
