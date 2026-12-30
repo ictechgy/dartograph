@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+## 0.18.1 - 2026-12-30
+
 - `routes --role client`가 빌드 설정에 따라 달라지는 URL·동사·base를 확정값으로 내지 않는다. `String.fromEnvironment`·`bool.hasEnvironment` 등에서 읽은 값, 그것을 읽는 상수(`kReleaseMode` 같은 다른 패키지의 상수 포함), 조건부 import·export로 들어온 값은 dynamic이 되고, 새 한계 `route-environment-values:`가 그 식을 센다. 지금까지는 분석기의 기본값을 `dynamic: false`로 냈다. const 생성자는 암시적으로 부르는 상위 생성자까지 따라가고, 같은 파일을 두 번 import하면 참조가 쓴 접두사로 따로 판정한다.
 
 - `dead`가 `jsonEncode`가 부를 수 있는 인스턴스 `toJson()`(본문이 있고 필수 매개변수가 없는 것)과 그것이 쓰는 선언을 새 보존 근거 `jsonProtocol`로 보존한다. 호출이 SDK 안에서 일어나 살아 있는 모델이 미도달로 보고됐다. 그래서 이런 메서드가 있는 미사용 클래스도 override와 같이 기본으로는 보존되며, `dead --report-override-only`는 그것을 살린 `toJson()`과 함께 계속 보고한다. `dead --report-test-only`도 테스트만 만드는 모델을 계속 보고하고, `retained_names`·`retained_files`에 맞은 `toJson()`은 조건 없는 루트로 남는다. 이런 메서드가 변경됐거나 영향받으면 `impact`가 `json-protocol-callers:` 한계를 낸다. 증분 캐시 신원이 바뀌어 첫 실행은 캐시 없이 돈다. **소스 호환성:** 공개 enum `RetentionReason`에 `jsonProtocol` 값이 늘어, 값을 모두 적은 `switch`는 `RetentionReason.jsonProtocol => …`나 `_` 분기를 더해야 컴파일된다. 기존 값의 `index`는 그대로다.
