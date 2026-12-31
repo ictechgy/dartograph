@@ -45,3 +45,6 @@ SOUL.md
 TOOLS.md
 USER.md
 doc/AGENT-WORKFLOW-AUDIT.md
+
+# graph-harness 스펙이다. pub은 최상위 docs/를 doc/로 바꾸라고 경고한다
+docs/

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- `impact`에 AI 에이전트용 압축 출력 `--format agent`를 더했다. 영향 심볼마다 깊이·선언 위치·이름·근거(`[direct]`·`[candidate]`)·그 위치의 소스 줄을 한 줄로 내고, 기본 20줄(`--limit`으로 변경)을 넘으면 생략한 수를, 한계는 개수를 알린다. 기본값은 `text` 그대로이고 기존 형식의 출력도 바뀌지 않는다.
+
 ## 0.18.1 - 2026-12-30
 
 - `routes --role client`가 빌드 설정에 따라 달라지는 URL·동사·base를 확정값으로 내지 않는다. `String.fromEnvironment`·`bool.hasEnvironment` 등에서 읽은 값, 그것을 읽는 상수(`kReleaseMode` 같은 다른 패키지의 상수 포함), 조건부 import·export로 들어온 값은 dynamic이 되고, 새 한계 `route-environment-values:`가 그 식을 센다. 지금까지는 분석기의 기본값을 `dynamic: false`로 냈다. const 생성자는 암시적으로 부르는 상위 생성자까지 따라가고, 같은 파일을 두 번 import하면 참조가 쓴 접두사로 따로 판정한다.

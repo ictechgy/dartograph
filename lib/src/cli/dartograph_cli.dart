@@ -966,13 +966,14 @@ Future<int> _runImpact(
         'github-actions' => ImpactFormat.githubActions,
         'sarif' => ImpactFormat.sarif,
         'test-list' => ImpactFormat.testList,
+        'agent' => ImpactFormat.agent,
         _ => null,
       };
       if (parsed == null) {
         error.writeln(
           'Unknown report format: $value '
           '(expected text, json, markdown, github-actions, sarif, '
-          'or test-list).',
+          'test-list, or agent).',
         );
         return ExitStatus.usage.code;
       }
@@ -1113,7 +1114,8 @@ Future<int> _runImpact(
       changedSources: changedSources,
       changedSymbols: changedSymbols,
       maxDepth: depthOption,
-      limit: limitOption,
+      // agent는 --limit을 표시 줄 상한으로만 쓰고 깊이·생략 수는 전체로 센다.
+      limit: format == ImpactFormat.agent ? null : limitOption,
       packageRoots: [
         for (final package in indexed.workspacePackages) package.path,
       ],
@@ -1142,6 +1144,8 @@ Future<int> _runImpact(
       );
     }
     limitations.addAll(_jsonProtocolLimitation(indexed, report));
+    final sourceRoot = rootPath;
+    final sourceFiles = <String, List<String>?>{};
     output.write(
       ImpactReporter.render(
         format ?? ImpactFormat.text,
@@ -1150,6 +1154,19 @@ Future<int> _runImpact(
         explainId: symbol,
         known: symbol == null ? null : report.missingSymbols.isEmpty,
         input: input,
+        seed: snapshot.nodes.where((node) => node.id == symbol).firstOrNull,
+        agentMaxLines: limitOption ?? defaultAgentMaxLines,
+        sourceLine: (path, line) {
+          final read = _querySourceLines(
+            sourceRoot,
+            'project:$path',
+            line,
+            0,
+            sourceFiles,
+          )?.single;
+          // 분석 뒤 짧아진 파일은 마지막 줄로 잘려 오므로 다른 줄이면 버린다.
+          return read?['line'] == line ? read!['text'] as String : null;
+        },
       ),
     );
     // 미발견 심볼은 query/--explain 계열과 같이 64로 구분한다(보고는 그대로).
@@ -4466,9 +4483,9 @@ Usage: dartograph [--help] [--version]
        dartograph compare [--format <text|json|sarif>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <before-package-root> <after-package-root>
        dartograph affected [--format <text|json|sarif>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <git-ref> <package-root>
        dartograph impact --before <prepared-base-root> [--format <text|json|markdown>] [--depth <n>] [--limit <n>] [--fail-on <level>] [--workspace] <current-root>
-       dartograph impact --since <git-ref> [--format <text|json|markdown|github-actions|sarif|test-list>] [--depth <n>] [--limit <n>] [--fail-on <level>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <package-root>
-       dartograph impact --changed <changes.json> [--format <text|json|markdown|github-actions|sarif|test-list>] [--depth <n>] [--limit <n>] [--fail-on <level>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <package-root>
-       dartograph impact --symbol <symbol-id> [--format <text|json|markdown|github-actions|sarif|test-list>] [--depth <n>] [--limit <n>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <package-root>
+       dartograph impact --since <git-ref> [--format <text|json|markdown|github-actions|sarif|test-list|agent>] [--depth <n>] [--limit <n>] [--fail-on <level>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <package-root>
+       dartograph impact --changed <changes.json> [--format <text|json|markdown|github-actions|sarif|test-list|agent>] [--depth <n>] [--limit <n>] [--fail-on <level>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <package-root>
+       dartograph impact --symbol <symbol-id> [--format <text|json|markdown|github-actions|sarif|test-list|agent>] [--depth <n>] [--limit <n>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <package-root>
        dartograph skill [--install <skills-directory> [--force]]
        dartograph setup [--target <claude|cursor|codex|opencode>] [--install [<package-root>] [--force]] [--uninstall [<package-root>]]
        dartograph runtime [--verify|--no-verify] [--format <fmt>] [--dart-define KEY=VALUE]... [--env KEY=VALUE]... [--limit <n>] [--kinds <csv>] [--statuses <csv>] [--fail-on <none|low|medium|high>] [--execute <dart-entrypoint>] [--workspace] [--record <dir>] <package-root>
@@ -4736,6 +4753,12 @@ locations, not expression locations. Test paths are static review candidates.
 --format test-list prints only the affected test library paths, one per line,
 ready to feed `dart test` (it is never truncated by --limit; an empty list
 means no observed static candidates; it never authorizes skipping tests).
+--format agent prints a compact packet for AI agents: one line per impacted
+symbol (depth, declaration location, name, [direct] or [candidate] evidence and
+the source line at that location, which is the first doc comment line of a
+documented declaration), at most 20 lines unless --limit <n> sets another cap,
+then the omitted count and the number of limitations. [candidate] means the path
+needs an implementation-to-contract dispatch step. It does not support --before.
 --fail-on <level> turns a risk level of at least <level> into exit 1
 (default none). Impact is an observed dependency reachability, not a deletion
 verdict; an unlisted declaration is not proven unaffected.
