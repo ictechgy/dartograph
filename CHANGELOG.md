@@ -4,6 +4,8 @@ A Korean version of this changelog is kept in [CHANGELOG.ko.md](CHANGELOG.ko.md)
 
 ## Unreleased
 
+- `impact` adds `--format agent`, a compact packet for AI agents: one line per impacted symbol (depth, declaration location, name, `[direct]` or `[candidate]` evidence and the source line at that location), at most 20 lines unless `--limit` sets another cap, followed by the omitted count and the number of limitations. The default stays `text`, and the output of every existing format is unchanged.
+
 ## 0.18.1 - 2026-12-30
 
 - `routes --role client` no longer states a URL, verb or base that depends on the build configuration as proven. A value read from `String.fromEnvironment`, `bool.hasEnvironment` and similar, from a constant that reads one (including another package's, such as `kReleaseMode`), or through a conditional import or export becomes dynamic, and the new `route-environment-values:` limitation counts those expressions. The analyzer's default had been reported with `dynamic: false`. A const constructor is followed through the superclass constructors it calls implicitly, and two imports of one file are judged by the prefix each reference uses.

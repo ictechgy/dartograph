@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'report_escapes.dart';
 
 import '../analysis/impact_analyzer.dart';
+import '../core/graph_node.dart';
 
 /// `impact`가 지원하는 출력 형식이다.
 enum ImpactFormat {
@@ -28,7 +29,22 @@ enum ImpactFormat {
   /// 빈 출력을 걸러야 한다(GNU `xargs -r`, 또는 macOS/BSD `xargs`는 빈 입력을
   /// 건너뛴다).
   testList,
+
+  /// 에이전트 문맥을 아끼는 심볼당 한 줄 요약이다.
+  ///
+  /// 영향 심볼을 기본 [defaultAgentMaxLines]줄까지만 싣고 생략한 수를 밝힌다.
+  /// limitations는 개수만 싣는다. 전체 근거는 [json]이 낸다.
+  agent,
 }
+
+/// [ImpactFormat.agent]가 싣는 영향 심볼 줄의 기본 상한이다(`--limit`이 바꾼다).
+const defaultAgentMaxLines = 20;
+
+/// [ImpactFormat.agent]의 소스 미리보기 글자 수 상한이다.
+const _maxPreviewCharacters = 72;
+
+/// 프로젝트 상대 경로와 1부터 시작하는 줄의 소스 한 줄이다. 읽을 수 없으면 null.
+typedef SourceLineReader = String? Function(String path, int line);
 
 /// 영향 사전 점검 결과를 형식별로 손실 없이 직렬화한다.
 ///
@@ -39,6 +55,10 @@ enum ImpactFormat {
 /// 링크·HTML·멘션 주입도 막는다. 정상 입력은 바이트 불변이다.
 abstract final class ImpactReporter {
   /// [format]에 맞춰 [report]를 렌더링한다.
+  ///
+  /// [seed]·[agentMaxLines]·[sourceLine]은 [ImpactFormat.agent]만 쓴다. [seed]는
+  /// [explainId]의 그래프 정점이고(미발견이면 null), 상한 밖 항목을 셀 수 있게
+  /// [report]는 `limit` 없이 계산한 것이어야 한다.
   static String render(
     ImpactFormat format,
     ImpactReport report, {
@@ -46,6 +66,9 @@ abstract final class ImpactReporter {
     String? explainId,
     bool? known,
     Map<String, Object?> input = const {},
+    GraphNode? seed,
+    int agentMaxLines = defaultAgentMaxLines,
+    SourceLineReader? sourceLine,
   }) {
     final limits = {
       ...limitations,
@@ -55,7 +78,10 @@ abstract final class ImpactReporter {
         'file-wide-seeds: every declaration in a changed source is selected; changed lines are not isolated',
       if (report.depthLimited)
         'impact-depth-truncated: unvisited dependents remain beyond the requested depth',
-      if (input.isNotEmpty && format != ImpactFormat.json)
+      // json은 input을 필드로 싣고, agent는 json에서 볼 수 있는 한계만 센다.
+      if (input.isNotEmpty &&
+          format != ImpactFormat.json &&
+          format != ImpactFormat.agent)
         'input-provenance: ${jsonEncode(input)}',
     }.toList()..sort();
     return switch (format) {
@@ -71,7 +97,121 @@ abstract final class ImpactReporter {
       ImpactFormat.githubActions => _githubActions(report, limits),
       ImpactFormat.sarif => _sarif(report, limits),
       ImpactFormat.testList => _testList(report),
+      ImpactFormat.agent => _agent(
+        report,
+        limits.length,
+        symbolId: explainId,
+        seed: seed,
+        maxLines: agentMaxLines,
+        sourceLine: sourceLine,
+      ),
     };
+  }
+
+  /// 심볼당 한 줄로 줄인 에이전트용 요약이다.
+  static String _agent(
+    ImpactReport report,
+    int limitationCount, {
+    required String? symbolId,
+    required GraphNode? seed,
+    required int maxLines,
+    required SourceLineReader? sourceLine,
+  }) {
+    // impacted는 (깊이, ID) 순이라 마지막 항목이 가장 깊다.
+    final maxDepth = report.impacted.isEmpty ? 0 : report.impacted.last.depth;
+    final output = StringBuffer()
+      ..writeln(
+        '[IMPACT] ${_agentRoots(report, symbolId, seed)} '
+        '| reached:${report.coverage.transitivelyImpacted} | depth:$maxDepth'
+        '${report.depthLimited ? ' | truncated:depth' : ''}',
+      );
+    final shown = report.impacted.take(maxLines).toList();
+    for (final item in shown) {
+      // 구현→계약 투영을 거친 경로는 동적 디스패치 후보일 뿐이다
+      // (language-traversal의 evidence와 같은 이름).
+      final evidence = item.pathEvidence.isEmpty ? 'direct' : 'candidate';
+      output.writeln(
+        '  d${item.depth} ${_agentLocation(item.id, item.source, item.line)} '
+        '${_agentName(item.id)} [$evidence]${_agentPreview(item, sourceLine)}',
+      );
+    }
+    final omitted = report.coverage.transitivelyImpacted - shown.length;
+    if (omitted > 0) {
+      output.writeln(
+        '  ... +$omitted more (re-run with --format json for full list)',
+      );
+    }
+    // 그래프에 없는 요청은 "영향 0개"와 구분한다.
+    final notFound = [
+      ...report.missingSymbols,
+      ...report.unattributedSources.map(ReportEscapes.sourcePath),
+    ];
+    if (notFound.isNotEmpty) {
+      output.writeln('not-found: ${_agentList(notFound, 5)}');
+    }
+    if (limitationCount > 0) {
+      output.writeln(
+        'unknown: $limitationCount repo-wide limitation(s) '
+        '(see --format json)',
+      );
+    }
+    return output.toString();
+  }
+
+  /// 요약 첫 줄의 씨앗이다. 파일 씨앗은 선언을 모두 고르므로 파일 이름으로 적는다.
+  static String _agentRoots(
+    ImpactReport report,
+    String? symbolId,
+    GraphNode? seed,
+  ) {
+    if (symbolId != null) {
+      if (seed == null) {
+        return '${ReportEscapes.escapeText(symbolId)} (not-found)';
+      }
+      final source = seed.sourceUri;
+      final path = source == null ? null : ReportEscapes.sourcePath(source);
+      return '${_agentName(symbolId)} '
+          '(${_agentLocation(symbolId, path, seed.line)})';
+    }
+    if (report.changedSources.isEmpty) return '(no changed sources)';
+    return _agentList([
+      for (final source in report.changedSources)
+        report.unattributedSources.contains(source)
+            ? '${ReportEscapes.sourcePath(source)} (not-found)'
+            : '${source.split('/').last} (${ReportEscapes.sourcePath(source)}:1)',
+    ], 2);
+  }
+
+  /// 앞 [max]개와 나머지 수다.
+  static String _agentList(List<String> values, int max) {
+    final head = values.take(max).map(ReportEscapes.escapeText).join(', ');
+    return values.length > max ? '$head +${values.length - max}' : head;
+  }
+
+  /// text 형식과 같이 줄을 모르면 1로 적고, 소스를 모르면 ID를 적는다.
+  static String _agentLocation(String id, String? path, int? line) =>
+      path == null
+      ? ReportEscapes.escapeText(id)
+      : '${ReportEscapes.escapeText(path)}:${line ?? 1}';
+
+  /// 라이브러리를 뺀 선언 이름이다. 라이브러리 정점은 파일 이름이다.
+  static String _agentName(String id) {
+    final separator = id.indexOf('::');
+    return ReportEscapes.escapeText(
+      separator < 0 ? id.split('/').last : id.substring(separator + 2),
+    );
+  }
+
+  /// 위치 줄의 미리보기다(문서 주석이 있는 선언은 주석 첫 줄이다). 줄을 모르거나
+  /// 읽을 수 없으면 비운다.
+  static String _agentPreview(ImpactedSymbol item, SourceLineReader? read) {
+    final source = item.source;
+    final line = item.line;
+    if (read == null || source == null || line == null) return '';
+    final text = ReportEscapes.escapeText((read(source, line) ?? '').trim());
+    if (text.isEmpty) return '';
+    // rune 단위로 잘라 서러게이트 쌍을 가르지 않는다.
+    return ' | ${String.fromCharCodes(text.runes.take(_maxPreviewCharacters))}';
   }
 
   /// 테스트 라이브러리 경로를 한 줄에 하나씩 낸다.

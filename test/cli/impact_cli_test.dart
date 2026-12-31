@@ -533,6 +533,108 @@ void main() {
     }
   });
 
+  test('impact --format agent prints a compact packet and leaves the default '
+      'format alone', () async {
+    Future<String> render(List<String> options, {int status = 0}) async {
+      final output = StringBuffer();
+      expect(
+        await run(['impact', ...options, directory.path], output: output),
+        status,
+        reason: '$options',
+      );
+      return output.toString();
+    }
+
+    indexed.graph.addNode(
+      GraphNode(
+        id: 'project:lib/b.dart::Late',
+        sourceUri: 'project:lib/b.dart',
+        line: 1,
+        column: 1,
+      ),
+    );
+    indexed.graph.addNode(
+      GraphNode(
+        id: 'project:lib/b.dart::Shrunk',
+        sourceUri: 'project:lib/b.dart',
+        line: 9,
+        column: 1,
+      ),
+    );
+    for (final caller in ['Late', 'Shrunk']) {
+      indexed.graph.addEdge(
+        GraphEdge(
+          sourceId: 'project:lib/b.dart::$caller',
+          targetId: 'project:lib/a.dart::Foo',
+          kind: EdgeKind.call,
+        ),
+      );
+    }
+    const symbol = ['--symbol', 'project:lib/a.dart::Foo'];
+    final json =
+        jsonDecode(await render([...symbol, '--format', 'json']))
+            as Map<String, Object?>;
+    final limitations = (json['limitations'] as List).length;
+
+    final lines = (await render([...symbol, '--format', 'agent'])).split('\n');
+    expect(lines.first, '[IMPACT] Foo (lib/a.dart:1) | reached:6 | depth:2');
+    // 실제 파일의 줄을 읽고, 파일 끝을 넘는 줄은 다른 줄로 대신하지 않는다.
+    expect(lines, contains('  d1 lib/b.dart:1 Late [direct] | // lib/b.dart'));
+    expect(lines, contains('  d1 lib/b.dart:9 Shrunk [direct]'));
+    expect(
+      lines,
+      contains(
+        'unknown: $limitations repo-wide limitation(s) (see --format json)',
+      ),
+    );
+
+    // --limit은 줄 상한만 바꾼다. 도달 수와 깊이는 전체 기준이다.
+    final limited = await render([
+      ...symbol,
+      '--limit',
+      '1',
+      '--format',
+      'agent',
+    ]);
+    expect(limited, startsWith('${lines.first}\n  d1 '));
+    expect(
+      limited,
+      contains('\n  ... +5 more (re-run with --format json for full list)\n'),
+    );
+
+    // 파일 씨앗과, 그래프에 없는 파일·심볼이다.
+    final files = await render([
+      '--changed',
+      changedFile(['lib/a.dart', 'lib/gone.dart']).path,
+      '--format',
+      'agent',
+    ]);
+    expect(
+      files,
+      startsWith(
+        '[IMPACT] a.dart (lib/a.dart:1), lib/gone.dart (not-found) '
+        '| reached:6 | depth:2\n',
+      ),
+    );
+    expect(files, contains('\nnot-found: lib/gone.dart\n'));
+    final missing = await render([
+      '--symbol',
+      'nope',
+      '--format',
+      'agent',
+    ], status: 64);
+    expect(
+      missing,
+      startsWith(
+        '[IMPACT] nope (not-found) | reached:0 | depth:0\nnot-found: nope\n',
+      ),
+    );
+
+    // 기본 형식은 text 그대로다.
+    expect(await render(symbol), await render([...symbol, '--format', 'text']));
+    expect(await render(symbol), startsWith('changed: 1 declaration(s)'));
+  });
+
   test('impact --format test-list prints only affected test paths', () async {
     final output = StringBuffer();
     expect(

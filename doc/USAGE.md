@@ -69,9 +69,9 @@ dartograph query <symbol-id-or-name> [--baseline <file>] [--depth <n>] [--limit 
 dartograph query --batch <requests.json> [--baseline <file>] [--depth <n>] [--limit <n>] [--with-source] [--source-context <n>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <package-root>
 dartograph compare [--format <text|json|sarif>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <before-package-root> <after-package-root>
 dartograph affected [--format <text|json|sarif>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <git-ref> <package-root>
-dartograph impact --since <git-ref> [--format <text|json|markdown|github-actions|sarif|test-list>] [--depth <n>] [--limit <n>] [--fail-on <none|low|medium|high>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <package-root>
-dartograph impact --changed <changes.json> [--format <text|json|markdown|github-actions|sarif|test-list>] [--depth <n>] [--limit <n>] [--fail-on <level>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <package-root>
-dartograph impact --symbol <symbol-id> [--format <text|json|markdown|github-actions|sarif|test-list>] [--depth <n>] [--limit <n>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <package-root>
+dartograph impact --since <git-ref> [--format <text|json|markdown|github-actions|sarif|test-list|agent>] [--depth <n>] [--limit <n>] [--fail-on <none|low|medium|high>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <package-root>
+dartograph impact --changed <changes.json> [--format <text|json|markdown|github-actions|sarif|test-list|agent>] [--depth <n>] [--limit <n>] [--fail-on <level>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <package-root>
+dartograph impact --symbol <symbol-id> [--format <text|json|markdown|github-actions|sarif|test-list|agent>] [--depth <n>] [--limit <n>] [--incremental <dir> | --incremental-user-cache] [--workspace] [--record <dir>] <package-root>
 dartograph skill [--install <skills-directory> [--force]]
 dartograph setup [--target <claude|cursor|codex|opencode>] [--install [<package-root>] [--force]] [--uninstall [<package-root>]]
 dartograph runtime [--verify|--no-verify] [--format <text|json|markdown|github-actions|sarif>] [--dart-define KEY=VALUE]... [--env KEY=VALUE]... [--limit <n>] [--kinds <csv>] [--statuses <csv>] [--fail-on <none|low|medium|high>] [--execute <dart-entrypoint>] [--workspace] [--record <dir>] <package-root>
@@ -784,7 +784,7 @@ MCP `impact_query`와 `dartograph_explore`에는 `packageRoot`와 `beforeRoot`�
 의존하는 **심볼**을 최단 사용 경로·깊이와 함께 나열하고, 변경 선언으로 들어오는
 **호출자 선언 위치**(파일·줄·열, 호출식 위치가 아님), 변경 라이브러리를 (전이적으로) import하는 **관련 테스트
 라이브러리**, 그리고 팩터별 **위험도**(0–100, `low`/`medium`/`high`)를 함께 낸다.
-사람은 `text`·`markdown`, CI는 `github-actions`·`sarif`, 자동화는 `json`을 쓴다.
+사람은 `text`·`markdown`, CI는 `github-actions`·`sarif`, 자동화는 `json`, 문맥을 아껴야 하는 AI 에이전트는 `agent`를 쓴다.
 
 씨앗은 정확히 하나를 준다: `--since <git-ref>`(Git 변경 파일, `affected`와 같은
 전체 이력·심볼릭 링크 양방향 매칭), `--changed <changes.json>`(프로젝트 상대 경로의
@@ -828,6 +828,21 @@ tests=$(dartograph impact --since origin/main --format test-list .)
 나 `while IFS= read -r` 루프를 쓴다. `--fail-on`과 조합할 때는 파이프라인 마지막
 명령의 종료 코드만 남으므로 `set -o pipefail`을 켜거나 결과를 변수에 담아
 확인한다.
+
+`--format agent`는 영향 심볼을 한 줄에 하나씩 줄여 낸다. 기본은 20줄까지이고 `--limit <n>`이
+그 상한을 바꾼다. 상한 밖 항목은 생략한 수로, limitations는 개수로만 알린다:
+
+```text
+[IMPACT] Foo.run (lib/foo.dart:12) | reached:23 | depth:3
+  d1 lib/bar.dart:40 Bar.start [direct] | void start() => foo.run();
+  ... +22 more (re-run with --format json for full list)
+unknown: 4 repo-wide limitation(s) (see --format json)
+```
+
+위치와 소스 줄은 호출식이 아니라 선언의 것이다(문서 주석이 있으면 주석 첫 줄이다). `[direct]`는 분석기가 해석한 간선만
+거친 경로, `[candidate]`는 구현→계약 투영(동적 디스패치 후보)을 거친 경로다. `--depth`가
+탐색을 자르면 첫 줄에 `truncated:depth`가, 그래프에 없는 심볼이나 변경 파일이 있으면
+`not-found:` 줄이 붙는다. `--before`와는 함께 쓸 수 없다. 전체 근거와 한계 원문은 `json`으로 본다.
 
 `--symbol`이 그래프에 없으면 `known:false`와 종료 코드 64로 구분한다(`query`·
 `dead --explain` 계열과 같다). `impact`는 관측된 의존 도달성이지 삭제 판정이 아니며,
