@@ -42,7 +42,7 @@ void main() {
     final status = await runDartograph(const ['--version'], output: output);
 
     expect(status, ExitStatus.success.code);
-    expect(output.toString(), 'dartograph 0.18.1\n');
+    expect(output.toString(), 'dartograph 0.19.0\n');
   });
 
   test(
