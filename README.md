@@ -22,7 +22,7 @@ empty directory, this creates a two-function package and asks what depends on
 `price`.
 
 ```bash
-dart pub global activate dartograph 0.19.0
+dart pub global activate dartograph 0.20.0
 
 mkdir -p demo/lib && cd demo
 printf 'name: demo\nenvironment:\n  sdk: ^3.11.0\n' > pubspec.yaml
@@ -127,12 +127,12 @@ script](https://github.com/ictechgy/dartograph/blob/main/tool/record_demo.py).
 
 ## Install
 
-This checkout targets **0.19.0**. Confirm the matching package on
+This checkout targets **0.20.0**. Confirm the matching package on
 [pub.dev](https://pub.dev/packages/dartograph); what changed in each release is
 in the [changelog](CHANGELOG.md).
 
 ```bash
-dart pub global activate dartograph 0.19.0
+dart pub global activate dartograph 0.20.0
 # or, on Dart 3.11+, an AOT-compiled install:
 dart install dartograph
 dartograph --version
@@ -434,9 +434,9 @@ dartograph mcp
   installs. With an empty `version`, every run installs the latest release on
   pub.dev and the action prints a notice.
   ```yaml
-  - uses: ictechgy/dartograph@<commit-sha> # v0.19.0
+  - uses: ictechgy/dartograph@<commit-sha> # v0.20.0
     with:
-      version: 0.19.0
+      version: 0.20.0
       command: dead
       args: --format sarif
       output-file: dead.sarif
