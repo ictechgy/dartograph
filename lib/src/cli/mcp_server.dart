@@ -15,6 +15,8 @@ import 'dartograph_cli.dart';
 
 /// dartograph가 구현하는 MCP 프로토콜 버전이다(stdio transport).
 const mcpProtocolVersion = '2025-11-25';
+
+/// 공통 MCP 규격 v1 지원 프로토콜 버전 목록(최신 우선)이다.
 const supportedMcpProtocolVersions = <String>[
   '2025-11-25',
   '2025-06-18',
@@ -45,6 +47,8 @@ const _runtimeToolName = 'runtime_query';
 
 /// `dartograph_explore` 통합 도구 이름이다.
 const exploreToolName = 'explore';
+
+/// 하위 호환을 위해 `tools/call`에서 계속 수락하는 레거시 통합 도구 이름이다.
 const legacyExploreToolName = 'dartograph_explore';
 
 /// 기존 네 도구의 `tools/list` 노출을 제어하는 환경 변수다.
@@ -227,7 +231,12 @@ Future<int> _serveMcpRequests({
       case 'initialize':
         final params = message['params'];
         if (params is! Map<String, Object?>) {
-          _writeError(output, id, _invalidParams, 'initialize params must be an object');
+          _writeError(
+            output,
+            id,
+            _invalidParams,
+            'initialize params must be an object',
+          );
           continue;
         }
         final requested = params['protocolVersion'];
