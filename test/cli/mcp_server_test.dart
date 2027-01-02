@@ -1715,7 +1715,7 @@ void main() {
           'Invalid arguments: closedApp must be a boolean',
           'Invalid arguments: unknown argument "impactSymbol" for verify_run',
           'Invalid arguments: depth must be an integer',
-          'Invalid arguments: unknown argument "extra" for dartograph_explore',
+          'Invalid arguments: unknown argument "extra" for explore',
           'Invalid arguments: changed must be an array of strings',
           'params.arguments must be an object',
         ],
