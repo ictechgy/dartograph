@@ -15,7 +15,7 @@ dartograph는 Dart 팀의 공식 분석기인 `package:analyzer`로 패키지의
 Dart SDK 3.11 이상이 필요하고 Flutter SDK는 없어도 됩니다. 빈 디렉터리에서 함수 두 개짜리 패키지를 만들고 `price`에 의존하는 코드를 물어봅니다.
 
 ```bash
-dart pub global activate dartograph 0.19.0
+dart pub global activate dartograph 0.20.0
 
 mkdir -p demo/lib && cd demo
 printf 'name: demo\nenvironment:\n  sdk: ^3.11.0\n' > pubspec.yaml
@@ -95,10 +95,10 @@ unknown: <n> repo-wide limitation(s) (see --format json)
 
 ## 설치
 
-이 checkout의 대상은 **0.19.0**입니다. 같은 버전의 패키지는 [pub.dev](https://pub.dev/packages/dartograph)에서 확인하고, 릴리스별 변경 사항은 [변경 이력](CHANGELOG.ko.md)에서 확인하세요.
+이 checkout의 대상은 **0.20.0**입니다. 같은 버전의 패키지는 [pub.dev](https://pub.dev/packages/dartograph)에서 확인하고, 릴리스별 변경 사항은 [변경 이력](CHANGELOG.ko.md)에서 확인하세요.
 
 ```bash
-dart pub global activate dartograph 0.19.0
+dart pub global activate dartograph 0.20.0
 # 또는 Dart 3.11+에서는 AOT 컴파일 설치:
 dart install dartograph
 dartograph --version
@@ -262,9 +262,9 @@ dartograph mcp
 
 - 재사용할 수 있는 composite 액션([`action.yml`](action.yml))으로 GitHub Actions에서 CLI를 실행할 수 있습니다. 게시된 릴리스(또는 체크아웃한 소스 경로)를 설치해 패키지를 분석하고 리포트 파일 하나를 씁니다(아래 예시). [`.github/workflows/impact-precheck.yml`](.github/workflows/impact-precheck.yml)은 액션 대신 CLI를 직접 실행하는 더 긴 예시로, PR 댓글, SARIF 업로드, 기본 브랜치 push에 대한 `--fail-on high` 게이트를 담고 있습니다. 액션과 CLI 릴리스를 모두 고정하세요. (릴리스 태그의) 커밋 SHA는 액션 자체를, `version`은 액션이 설치할 dartograph 릴리스를 고정합니다. `version`을 비워 두면 실행할 때마다 pub.dev의 최신 릴리스를 설치하고 액션이 notice를 남깁니다.
   ```yaml
-  - uses: ictechgy/dartograph@<commit-sha> # v0.19.0
+  - uses: ictechgy/dartograph@<commit-sha> # v0.20.0
     with:
-      version: 0.19.0
+      version: 0.20.0
       command: dead
       args: --format sarif
       output-file: dead.sarif

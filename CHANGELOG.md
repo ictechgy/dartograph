@@ -4,6 +4,10 @@ A Korean version of this changelog is kept in [CHANGELOG.ko.md](CHANGELOG.ko.md)
 
 ## Unreleased
 
+## 0.20.0 - 2027-01-02
+
+- Align `dartograph mcp` to the 9-tool common MCP v1 standard: 4-version negotiation (`2025-11-25`..`2024-11-05`), strict `initialize.params` validation, and canonical short `explore` tool name (`dartograph_explore` kept as callable alias).
+
 ## 0.19.0 - 2027-01-01
 
 - `impact` adds `--format agent`, a compact packet for AI agents: one line per impacted symbol (depth, declaration location, name, `[direct]` or `[candidate]` evidence and the source line at that location), at most 20 lines unless `--limit` sets another cap, followed by the omitted count and the number of limitations. The default stays `text`, and the output of every existing format is unchanged.
